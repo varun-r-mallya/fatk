@@ -236,7 +236,8 @@ def sha256(path):
 @app.function(volumes={VOL: vol}, cpu=(16, 64), memory=(16384, 131072), timeout=2 * 3600,
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
-          config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool):
+          config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
+          vmlinux_base: str = ""):
     sm = Sampler()
     pr = Progress(jid, verbose, sampler=sm)
     t0 = time.time()
@@ -298,6 +299,16 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         else:
             cc = 'CC="ccache gcc" HOSTCC="ccache gcc"'
         mk = f"make -C {src} O={obj} {cc}"
+        # Delta base for vmlinux: the build the client has now. A warm container still holds it in out/
+        # (its hash was recorded last time); it is copied away because make replaces it.
+        basef = f"{root}/vmlinux.base"
+        subprocess.run(["rm", "-f", basef])
+        try:
+            last = open(f"{root}/vmlinux.sha256").read().strip()
+        except FileNotFoundError:
+            last = ""
+        if want_vmlinux and vmlinux_base and last == vmlinux_base and os.path.exists(f"{obj}/vmlinux"):
+            subprocess.run(["cp", f"{obj}/vmlinux", basef])
         cc0 = ccache_stats()
         if changed_cfg:
             sm.phase = "olddefconfig"
@@ -323,16 +334,40 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             return res
 
         # Artifacts in in-tree layout; .ko from modules.order (debug-stripped copies).
-        files = [a for a in ARTIFACTS if os.path.exists(f"{obj}/{a}") and (want_vmlinux or a != "vmlinux")]
+        # vmlinux travels separately from the tarball: as a zstd delta against the client's current
+        # vmlinux when possible, else as a full -19 --long copy (~1/3.4 of raw). Either is decoded by
+        # the client while it downloads.
+        files = [a for a in ARTIFACTS if os.path.exists(f"{obj}/{a}") and a != "vmlinux"]
         if os.path.exists(f"{obj}/vmlinux"):
-            res["vmlinux_hash"] = sha256(f"{obj}/vmlinux")
-            if not want_vmlinux:
-                # Not downloaded now: keep the latest one per tree on the Volume for `fatk --get-vmlinux`.
-                keep = f"{VOL}/out/fatk/{slot}"
-                os.makedirs(keep, exist_ok=True)
-                pr.run(f"zstd -q -f -T0 -3 {obj}/vmlinux -o {keep}/vmlinux.zst.tmp && "
-                       f"mv {keep}/vmlinux.zst.tmp {keep}/vmlinux.zst && echo {res['vmlinux_hash']} > {keep}/vmlinux.sha256",
-                       quiet=True)
+            vh = sha256(f"{obj}/vmlinux")
+            res["vmlinux_hash"] = vh
+            keep = f"{VOL}/out/fatk/{slot}"
+            os.makedirs(keep, exist_ok=True)
+            if not os.path.exists(basef) and want_vmlinux and vmlinux_base:
+                # cold container: the stored copy is the client's vmlinux if the hashes match
+                try:
+                    if open(f"{keep}/vmlinux.sha256").read().strip() == vmlinux_base:
+                        subprocess.run(f"zstd -dqf {keep}/vmlinux.zst -o {basef}", shell=True)
+                except FileNotFoundError:
+                    pass
+            if want_vmlinux and vh != vmlinux_base:
+                out = f"{VOL}/out/fatk/{jid}.vmlinux.zst"
+                lvl = "-19" if ncpu >= 32 else "-12"
+                if os.path.exists(basef):
+                    rc = pr.run(f"zstd -q -f -T0 {lvl} --long=31 --patch-from={basef} {obj}/vmlinux -o {out}",
+                                quiet=True)
+                    res["vmlinux_mode"] = "delta"
+                else:
+                    rc = pr.run(f"zstd -q -f -T0 {lvl} --long=31 {obj}/vmlinux -o {out}", quiet=True)
+                    res["vmlinux_mode"] = "full"
+                if rc:
+                    raise RuntimeError("compressing vmlinux failed")
+                res["vmlinux_file"] = out[len(VOL) + 1:]
+                res["vmlinux_bytes"] = os.path.getsize(out)
+            # Latest vmlinux per tree stays on the Volume: --get-vmlinux, and delta base for cold containers.
+            pr.run(f"zstd -q -f -T0 -3 {obj}/vmlinux -o {keep}/vmlinux.zst.tmp && "
+                   f"mv {keep}/vmlinux.zst.tmp {keep}/vmlinux.zst && echo {vh} > {keep}/vmlinux.sha256", quiet=True)
+            open(f"{root}/vmlinux.sha256", "w").write(vh)
         stage = f"{root}/stage"
         subprocess.run(["rm", "-rf", stage])
         mo = f"{obj}/modules.order"
@@ -369,8 +404,10 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             res["tarball"] = tarball[len(VOL) + 1:]
             res["tar_bytes"] = os.path.getsize(tarball)
             res["rc"] = rc
+        vb = res.get("vmlinux_bytes")
         pr.say(f"[fatk] {len(send)}/{len(files)} artifacts changed"
-               + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB to download" if send else ""))
+               + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB" if send else "")
+               + (f"; vmlinux as {res['vmlinux_mode']}: {vb / 2**20:.0f} MiB" if vb else ""))
         return res
     except Exception as e:
         pr.say(f"[fatk] error: {e}")

@@ -67,7 +67,8 @@ Nothing about the kernel is set up on Modal ahead of time. Each tree needs:
 | `fatk` | `make -j<nproc>` (default target) |
 | `fatk make <args>` | exactly your make args, e.g. `fatk make -j64 W=1 kernel/bpf/` (`-C`/`O=` are fatk's) |
 | `fatk -v ...` | stream full make output |
-| `fatk --vmlinux` | also download vmlinux this time (default: not) |
+| `fatk --no-vmlinux` | skip vmlinux this time (normally it comes as a zstd delta) |
+| `fatk --fast` | full/cold rebuild as fast as possible: 64 dedicated cores, stops 1 min after |
 | `fatk --get-vmlinux` | fetch the last build's vmlinux (gdb, crash, bpftool, selftests) |
 | `fatk -p` / `fatk --profile` | cost profile per phase + what-if core requests / show the last one |
 | `fatk --release` | stop the idle warm container now |
@@ -86,9 +87,13 @@ Containers request a small floor and may burst to a limit; the default is 4..64 
 Modal bills `max(request, actual use)`, so serial phases (linking, BTF) and idle time cost only the
 floor, about $0.22/h. The burst above the floor is best-effort: on a busy host the parallel compile can
 be slower. A container stays warm for 30 minutes after a build (at most ~$0.11 idle) so that a recompile
-after reading a patch is still incremental. `fatk --release` stops it early. Egress is $0.04/GiB (Modal
-includes some free allowance). vmlinux is not downloaded by default: it is most of the bytes, and
-`vng -r .` boots bzImage. `fatk --get-vmlinux` fetches it when you need symbols.
+after reading a patch is still incremental. `fatk --release` stops it early. `fatk --fast` instead requests 64 dedicated cores
+(~$3.5/h while running) in its own container pool that stops a minute after the build.
+
+Downloads: Modal includes 1 TiB of egress per billing cycle on every plan, so the limit is your
+connection, not cost. vmlinux (hundreds of MB raw) is sent as a zstd `--patch-from` delta against the
+vmlinux fatk put in your tree last time, or as a `-19 --long` full copy (about 1/3.4 of raw), decoded
+while it downloads and checksum-verified before it replaces the old one.
 
 Tips:
 - `W=1` on a config with `CONFIG_WERROR=y` turns upstream warnings into errors. Limit `W=1` to the
@@ -111,7 +116,7 @@ cpu_max = 64            # burst limit
 mem_mib = 4096
 mem_max_mib = 131072
 warm_seconds = 1800
-download_vmlinux = false
+download_vmlinux = true
 
 [llvm]
 enabled = true

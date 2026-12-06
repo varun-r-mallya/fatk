@@ -3,7 +3,9 @@
   fatk                          make -j<nproc> (default target: vmlinux, bzImage, modules)
   fatk make -j80 W=1 vmlinux    exactly your make args, nothing added (no -j either)
   fatk -v make ...              stream the full make output instead of a line every 10 s
-  fatk --vmlinux                also download vmlinux this time (hundreds of MB; default: not, see below)
+  fatk --no-vmlinux             don't download vmlinux this time (it comes as a zstd delta otherwise)
+  fatk --fast                   as fast as possible: 64 dedicated cores, for full/cold rebuilds; its
+                                container stops 1 min after (~$3.5/h while it runs)
   fatk --get-vmlinux            fetch the last build's vmlinux now (for gdb, crash, bpftool, selftests)
   fatk -n                       show what would be sent; starts nothing
   fatk -p ...                   print a cost profile after the build: time, CPU use and cost per
@@ -27,9 +29,10 @@ git bundle against a base the build machine already has. The first build of a tr
 on Modal from the branch's upstream remote over https. Built with gcc (or clang with LLVM=1), with
 ccache on the Volume. Back into the tree: bzImage, vmlinux, System.map, Module.symvers, modules.*,
 kernel.release and .ko files; only the files that changed since the last fatk are downloaded. vmlinux
-is not downloaded unless --vmlinux (or [build] download_vmlinux = true): vng boots bzImage and doesn't
-need it. It stays on the Volume for --get-vmlinux; a stale local vmlinux that fatk put there is removed
-so gdb/bpftool never read one that doesn't match the kernel you boot. Your .config is never
+comes as a zstd delta against the one fatk put in your tree last time (else a -19 --long full copy),
+decoded while it downloads and checksum-verified. With --no-vmlinux (or [build] download_vmlinux =
+false) a stale local vmlinux that fatk put there is removed so gdb/bpftool never read one that doesn't
+match the kernel you boot; fatk --get-vmlinux fetches it later. Your .config is never
 overwritten; if olddefconfig changed it remotely, the result lands in .config.fatk.
 
 Container: a (request, limit) of cores/memory from the config (default 4..64 cores, 4..128 GiB) that
@@ -67,7 +70,7 @@ LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
 DEFAULTS = {
     "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
     "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 1800,
-              "download_vmlinux": False},
+              "download_vmlinux": True},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": ""},
@@ -443,8 +446,49 @@ def download(vol, tree, res):
     except Exception:
         pass
     dt = time.time() - t
-    download.bytes, download.secs = n, dt
-    print(f"[fatk] downloaded {n / 2**20:.0f} MiB in {dt:.0f}s ({n / 2**20 / max(dt, 0.1):.0f} MiB/s)")
+    download.bytes, download.secs = download.bytes + n, download.secs + dt
+    print(f"[fatk] downloaded {n / 2**20:.0f} MiB in {dt:.0f}s ({n / 2**20 / max(dt, 0.1):.1f} MiB/s)")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def download_vmlinux(vol, tree, res):
+    """Stream the vmlinux delta (against the tree's current vmlinux) or full copy through zstd as it
+    arrives, verify the checksum, then swap it in. Returns True on success."""
+    t, mode = time.time(), res["vmlinux_mode"]
+    dst, tmp = os.path.join(tree, "vmlinux"), os.path.join(tree, ".vmlinux.fatk.tmp")
+    cmd = ["zstd", "-dqf", "--long=31", "-o", tmp] + (["--patch-from=" + dst] if mode == "delta" else [])
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    n = 0
+    try:
+        for chunk in vol.read_file(res["vmlinux_file"]):
+            p.stdin.write(chunk)
+            n += len(chunk)
+        p.stdin.close()
+    except BrokenPipeError:  # zstd gave up on a corrupt stream
+        pass
+    ok = p.wait() == 0 and os.path.exists(tmp) and file_sha256(tmp) == res["vmlinux_hash"]
+    try:
+        vol.remove_file(res["vmlinux_file"])
+    except Exception:
+        pass
+    if not ok:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        print("[fatk] vmlinux transfer failed verification; fatk --get-vmlinux fetches the stored copy")
+        return False
+    os.replace(tmp, dst)
+    dt = time.time() - t
+    download.bytes, download.secs = download.bytes + n, download.secs + dt
+    print(f"[fatk] vmlinux: {mode}, {n / 2**20:.0f} MiB transferred for {os.path.getsize(dst) / 2**20:.0f} MiB "
+          f"in {dt:.0f}s, checksum ok")
+    return True
 
 
 
@@ -839,8 +883,8 @@ def profile_cmd(argv):
 
 
 def parse_args(argv):
-    o = {"verbose": False, "vmlinux": bool(CFG["build"].get("download_vmlinux", False)), "dry": False,
-         "upstream": None, "make": [], "profile": False}
+    o = {"verbose": False, "vmlinux": bool(CFG["build"].get("download_vmlinux", True)), "dry": False,
+         "upstream": None, "make": [], "profile": False, "fast": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -853,6 +897,8 @@ def parse_args(argv):
             o["dry"] = True
         elif a == "-p":
             o["profile"] = True
+        elif a == "--fast":
+            o["fast"] = True
         elif a == "--no-vmlinux":
             o["vmlinux"] = False
         elif a == "--vmlinux":
@@ -892,6 +938,8 @@ def build_cmd(argv):
     bundle = make_bundle(tree, commit, base)
     cpu, mem = sizing()
     warm_s = int(CFG["build"]["warm_seconds"])
+    if o["fast"]:  # dedicated cores for a full rebuild; own container pool that stops 1 min after
+        cpu, mem, warm_s = (64.0, 80.0), (32768, 131072), 60
     print(f"[fatk] {os.path.basename(tree)} @ {head[:12]}{' + local changes' if dirty else ''}, "
           f"bundle {len(bundle) / 1024:.0f} KiB vs {base[:12]}"
           f"{f' (fetched on Modal from {fetch_url} {fetch_ref})' if fetch_url else ''}")
@@ -907,13 +955,14 @@ def build_cmd(argv):
 
     import modal
     deploy_if_needed()
-    f = fn("build").with_options(cpu=cpu, memory=mem)
+    f = fn("build").with_options(cpu=cpu, memory=mem, **({"scaledown_window": warm_s} if o["fast"] else {}))
     q = progress_queue()
     vol = modal.Volume.from_name(CFG["modal"]["volume"])
     old = local_hashes(tree, slot)
     kw = dict(slot=slot, base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=bundle, commit=commit,
               config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
-              want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}")
+              want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
+              vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "")
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)
@@ -937,6 +986,15 @@ def build_cmd(argv):
     t_start = (run_build.t_first or t0) - t0
     if res.get("tarball"):
         download(vol, tree, res)
+    hashes = dict(res.get("hashes", {}))
+    vh = res.get("vmlinux_hash")
+    if vh and o["vmlinux"]:
+        if res.get("vmlinux_file"):
+            if download_vmlinux(vol, tree, res):
+                hashes["vmlinux"] = vh
+        elif old.get("vmlinux") == vh:
+            hashes["vmlinux"] = vh  # unchanged
+    res["hashes"] = hashes
     prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
                                                 "download_mib": download.bytes / 2**20}, slot, o["make"])
     save_manifest(tree, slot, old, res.get("hashes", {}))
@@ -944,7 +1002,7 @@ def build_cmd(argv):
     if vh:
         open(os.path.join(CACHE, "manifest", slot + ".vmlinux"), "w").write(vh)
         lv = os.path.join(tree, "vmlinux")
-        if not o["vmlinux"] and os.path.exists(lv):
+        if "vmlinux" not in hashes and os.path.exists(lv):
             if "vmlinux" in old:   # fatk put it there and it is unmodified: it no longer matches bzImage
                 os.unlink(lv)
                 print("[fatk] removed the old vmlinux (stale vs. this build); fatk --get-vmlinux fetches the new one")
