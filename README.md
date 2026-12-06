@@ -128,7 +128,10 @@ are refused unless `allow_fast` is set.
    changed are rewritten. It then verifies the checkout against the snapshot and repairs any drift.
 4. **Build.** It runs `make O=<build dir>` with ccache on a Modal Volume. `.config` is sent on every
    build, and `olddefconfig` runs only when it changed.
-5. **Return.** Artifacts are hashed. Only those that differ from what your tree has are downloaded, in
+5. **Snapshot of the build state.** After a build, the checkout and object files are archived to the Volume,
+   in the background for normal builds and before returning for `--fast` builds. A cold container
+   restores the archive and continues incrementally. Disable it with `[build] snapshot = false`.
+6. **Return.** Artifacts are hashed. Only those that differ from what your tree has are downloaded, in
    in-tree layout. A failed build transfers nothing.
 
 ## Cost
@@ -199,6 +202,7 @@ mem_mib = 4096
 mem_max_mib = 131072
 warm_seconds = 1800       # how long a container stays warm after a build
 download_vmlinux = true
+snapshot = true           # archive build state to the Volume so cold builds stay incremental
 
 [llvm]
 enabled = true
@@ -233,10 +237,11 @@ collected for x86 (`bzImage`), riscv and arm64 (`Image`, `Image.gz`).
 
 - The build image is Arch Linux (current gcc, binutils, pahole). Remote and local object files are not
   interchangeable.
-- When the warm window ends, the container's disk is discarded. The next build is a cold rebuild with
-  ccache hits.
-- `fatk make -C <subdir>` relies on a kernel build in the same container. Use the same mode (`--fast` or
-  not) for the kernel and the subdirectory build.
+- When the warm window ends, the container's disk is discarded. The next build restores the latest
+  snapshot of the tree's build state, or, if there is none, rebuilds from ccache. Snapshots take several
+  GB of Volume space per tree for large debug configurations.
+- `fatk make -C <subdir>` relies on the tree's kernel build, either in the same container or restored
+  from its snapshot.
 - `uname -r` has no git suffix, because the remote checkout has no `.git`. `/proc/version` carries the
   commit instead.
 - Your source code is uploaded to your own Modal workspace.

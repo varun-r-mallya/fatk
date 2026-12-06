@@ -37,6 +37,9 @@ false) a stale local vmlinux that fatk put there is removed so gdb/bpftool never
 match the kernel you boot; fatk --get-vmlinux fetches it later. Your .config is never
 overwritten; if olddefconfig changed it remotely, the result lands in .config.fatk.
 
+Build state (checkout + objects) is snapshotted to the Volume after each build ([build] snapshot), so a
+cold container restores it and builds incrementally instead of from scratch.
+
 Container: a (request, limit) of cores/memory from the config (default 4..64 cores, 4..128 GiB) that
 stays warm 30 min after a build, so recompiles after reading a patch are still incremental. Modal
 bills max(request, actual use): idle and serial phases cost only the small request (~$0.22/h).
@@ -72,7 +75,7 @@ LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
 DEFAULTS = {
     "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
     "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 1800,
-              "download_vmlinux": True},
+              "download_vmlinux": True, "snapshot": True},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": "", "overlay": ""},
@@ -1040,7 +1043,8 @@ def build_cmd(argv):
               config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
               vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
-              label=head[:12] + ("+" if dirty else ""), subdir=subdir, overlay=overlay)
+              label=head[:12] + ("+" if dirty else ""), subdir=subdir, overlay=overlay,
+              snapshot=bool(CFG["build"].get("snapshot", True)), snapshot_sync=o["fast"])
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)

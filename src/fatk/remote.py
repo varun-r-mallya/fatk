@@ -224,12 +224,58 @@ def ensure_base(pr, base, fetch_url, fetch_ref):
     raise RuntimeError(f"base {base[:12]} not found at {fetch_url} {fetch_ref}: push it there, or pass --upstream")
 
 
+SNAP_LOCK = threading.Lock()  # a build waits for this container's background snapshot to finish
+
+
+def snap_path(slot):
+    return f"{VOL}/snap/{slot}.tar.zst"
+
+
+def save_snapshot(slot):
+    """Archive /build/<slot> (checkout, objects, index, bookkeeping) to the Volume, replacing the previous
+    one, so a cold container can continue incrementally. Returns (seconds, bytes) or None on failure."""
+    t = time.time()
+    os.makedirs(f"{VOL}/snap", exist_ok=True)
+    tmp = snap_path(slot) + ".tmp"
+    ex = " ".join(f"--exclude={slot}/{x}" for x in ("stage", "b.bundle", "list-*", "vmlinux.base"))
+    r = subprocess.run(f"tar -C /build {ex} -cf - {slot} | zstd -q -f -T0 -1 -o {tmp}", shell=True,
+                       env={**os.environ, **ENV}, capture_output=True)
+    if r.returncode:
+        subprocess.run(["rm", "-f", tmp])
+        return None
+    os.replace(tmp, snap_path(slot))
+    vol.commit()
+    return time.time() - t, os.path.getsize(snap_path(slot))
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def snapshot_after(slot, wanted, sync, pr, res):
+    if not wanted:
+        return
+    if sync:  # short-lived container (--fast): save before returning so the next container can restore
+        pr.say("[fatk] saving build snapshot (container stops soon)...")
+        r = save_snapshot(slot)
+        pr.say(f"[fatk] snapshot saved in {r[0]:.0f}s ({r[1] / 2**30:.1f} GiB)" if r else "[fatk] snapshot failed")
+        res["snapshot"] = r
+        return
+
+    # Taken here, released by the thread when done: a next build on this container waits instead of racing
+    # the archive (threading.Lock may be released from another thread).
+    SNAP_LOCK.acquire()
+
+    def bg():
+        try:
+            save_snapshot(slot)
+        finally:
+            SNAP_LOCK.release()
+    threading.Thread(target=bg, daemon=True).start()
 
 
 # The client overrides cpu/memory per call with (request, limit) tuples; Modal bills max(request, use).
@@ -239,7 +285,8 @@ def sha256(path):
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
-          vmlinux_base: str = "", label: str = "", subdir: str = "", overlay: str = ""):
+          vmlinux_base: str = "", label: str = "", subdir: str = "", overlay: str = "",
+          snapshot: bool = True, snapshot_sync: bool = False):
     # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
     # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
     ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
@@ -252,6 +299,10 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
     ncpu = os.cpu_count()
     ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     res = {"rc": 1}
+    if SNAP_LOCK.locked():
+        pr.say("[fatk] waiting for this container's snapshot of the previous build to finish")
+    with SNAP_LOCK:
+        pass
     warm = os.path.exists(index)
     try:
         pr.say(f"[fatk] {'warm' if warm else 'cold'} container, {ncpu} threads")
@@ -259,6 +310,17 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             vol.reload()  # see bases/ccache committed by other containers since this one started
         except Exception as e:
             pr.say(f"[fatk] volume reload skipped: {e}")
+        if not warm and snapshot and os.path.exists(snap_path(slot)):
+            # Restore the last build state of this tree: the build continues incrementally instead of cold.
+            sm.phase = "restore"
+            t = time.time()
+            if pr.run(f"zstd -dc {snap_path(slot)} | tar -C /build -xf -", quiet=True) == 0:
+                warm = os.path.exists(index)
+                pr.say(f"[fatk] restored the last build of this tree from the Volume in {time.time() - t:.0f}s "
+                       f"({os.path.getsize(snap_path(slot)) / 2**30:.1f} GiB)")
+            else:
+                subprocess.run(["rm", "-rf", root])
+                pr.say("[fatk] snapshot restore failed; building cold")
         if overlay and not os.path.exists(f"/tmp/overlay-{os.path.basename(overlay)}"):
             # Local files the client asked for (e.g. extra cross-sysroot libraries), unpacked at the same
             # absolute paths in this container before building.
@@ -271,7 +333,9 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         sm.phase = "checkout"
 
         os.makedirs(src, exist_ok=True)
-        git = f"git --git-dir={GIT_DIR}"
+        git = f"git -c core.checkStat=minimal -c core.trustctime=false --git-dir={GIT_DIR}"
+        if os.path.exists(index):  # refresh stat info (cheap); after a restore it matches by mtime/size
+            pr.run(f"GIT_INDEX_FILE={index} {git} --work-tree={src} update-index -q --refresh >/dev/null", quiet=True)
         if bundle:
             open(f"{root}/b.bundle", "wb").write(bundle)
             rc = pr.run(f"{git} fetch -q {root}/b.bundle +refs/fatk/ship:refs/fatk/{slot}", quiet=True)
@@ -402,6 +466,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
                 res["tar_bytes"] = os.path.getsize(tarball)
             pr.say(f"[fatk] {len(send)}/{len(hashes)} files from {subdir} changed"
                    + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB" if send else ""))
+            snapshot_after(slot, snapshot and (pr.n_obj > 0 or bool(send)), snapshot_sync, pr, res)
             return res
 
         # Artifacts in in-tree layout; .ko from modules.order (debug-stripped copies).
@@ -492,6 +557,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         pr.say(f"[fatk] {len(send)}/{len(files)} artifacts changed"
                + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB" if send else "")
                + (f"; vmlinux as {res['vmlinux_mode']}: {vb / 2**20:.0f} MiB" if vb else ""))
+        snapshot_after(slot, snapshot and (pr.n_obj > 0 or bool(send) or changed_cfg), snapshot_sync, pr, res)
         return res
     except Exception as e:
         pr.say(f"[fatk] error: {e}")
