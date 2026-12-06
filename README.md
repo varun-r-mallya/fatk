@@ -57,7 +57,7 @@ cd ~/src/linux
 fatk --check              # verify the tree's setup (once per tree)
 fatk                      # first build of the session: cold container, served from ccache
 vng -r .
-b4 shazam <message-id>    # apply a series, edit, read; up to 30 min between builds stays warm
+b4 shazam <message-id>    # apply a series, edit, read; within 10 min stays warm, later restores the snapshot
 fatk                      # incremental rebuild
 vng -r .
 fatk --release            # stop the idle container at the end of the session
@@ -183,7 +183,7 @@ and 1 TiB of Volume storage **[docs]**, and a 30-day month.
 | Usage pattern | Unit cost | Builds/month | Builds/day |
 |---|---|---|---|
 | Cold builds only, `--release` after each | $0.095 per build | ~315 | ~10 |
-| Cold builds only, 30 min idle after each | $0.205 per build | ~145 | ~5 |
+| Cold builds only, 10 min idle after each | $0.13 per build | ~225 | ~7 |
 | `--fast` cold builds only | $0.33 per build | ~90 | ~3 |
 | Daily session: 1 cold + 10 warm + 3 h idle | $1.00 per day | ~330 | ~11 |
 | Same, with a 2-core / 2 GiB request | $0.67 per day | ~490 | ~16 |
@@ -218,7 +218,7 @@ cpu = 4                   # cores requested (billed floor)
 cpu_max = 64              # burst limit
 mem_mib = 4096
 mem_max_mib = 131072
-warm_seconds = 1800       # how long a container stays warm after a build
+warm_seconds = 600        # how long a container stays warm after a build
 download_vmlinux = true
 snapshot = true           # archive build state to the Volume so cold builds stay incremental
 linker = "lld"            # kernel builds link with ld.lld; "bfd" keeps GNU ld

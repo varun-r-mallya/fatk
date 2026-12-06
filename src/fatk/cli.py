@@ -53,7 +53,7 @@ Kernel builds link with ld.lld (multithreaded) unless you pass LD= or LLVM=, or 
 Switching linkers changes kernel config symbols, so the first build after a switch recompiles everything.
 
 Container: a (request, limit) of cores/memory from the config (default 4..64 cores, 4..128 GiB) that
-stays warm 30 min after a build, so recompiles after reading a patch are still incremental. Modal
+stays warm 10 min after a build (longer gaps restore the build snapshot instead). Modal
 bills max(request, actual use): idle and serial phases cost only the small request (~$0.22/h).
 
 Config: ~/.config/fatk/config.toml (written by fatk --init; FATK_CONFIG overrides the path).
@@ -86,7 +86,7 @@ LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
 
 DEFAULTS = {
     "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
-    "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 1800,
+    "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 600,
               "download_vmlinux": True, "snapshot": True, "linker": "lld"},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},

@@ -46,7 +46,7 @@ current commands and cost model.
 ```sh
 fatk                 # first build of the session is cold (served from ccache)
 vng -r .
-# edit / b4 shazam / read: up to warm_seconds (default 30 min) between builds stays incremental
+# edit / b4 shazam / read: within warm_seconds (default 10 min) stays warm; later builds restore the snapshot
 fatk                 # warm rebuild
 fatk --release       # end of session: idle time is the biggest cost
 ```
