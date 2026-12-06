@@ -32,6 +32,7 @@
   fatk --mcp                    run the MCP server (stdio) for agents; off unless [mcp] enabled = true
                                 and installed with the extra: uv tool install 'fatk[mcp]'
   fatk --version
+  --debug (or FATK_DEBUG=1)     with any command: print every modal command fatk runs and its output
 Then in the tree: vng -r .
 
 What is sent: HEAD plus uncommitted and untracked (non-ignored) changes, as one synthetic commit in a
@@ -149,9 +150,25 @@ def setup(required=True):
     os.makedirs(CACHE, exist_ok=True)
 
 
+DEBUG = os.environ.get("FATK_DEBUG", "") not in ("", "0")
+
+
+def debug(msg):
+    if DEBUG:
+        print(f"[fatk debug] {msg}", file=sys.stderr, flush=True)
+
+
 def modal_cli(*args, **kw):
     """The modal CLI from the same environment as fatk (works under `uv tool install fatk`)."""
-    return subprocess.run([sys.executable, "-m", "modal", *args], **kw)
+    debug(f"$ modal {' '.join(args)}")
+    r = subprocess.run([sys.executable, "-m", "modal", *args], **kw)
+    if DEBUG and kw.get("capture_output"):
+        for stream in (r.stdout, r.stderr):
+            text = stream.decode(errors="replace") if isinstance(stream, bytes) else (stream or "")
+            for line in text.strip().splitlines()[:40]:
+                debug(f"  {line}")
+    debug(f"  -> exit {r.returncode}")
+    return r
 
 
 def app_name():
@@ -219,6 +236,7 @@ def deploy_if_needed(force=False):
             pass
     print(f"fatk: deploying the Modal app '{app_name()}' (first run, or after an update/config change)...",
           file=sys.stderr)
+    debug(f"deploy env: {env}")
     r = modal_cli("deploy", REMOTE_FILE, env={**os.environ, **env}, capture_output=True, text=True)
     if r.returncode:
         die(f"modal deploy failed:\n{r.stdout}{r.stderr}")
@@ -1051,9 +1069,26 @@ def release_cmd(quiet=False):
             print("[fatk] no fatk containers running")
         return
     for c in cs:
-        modal_cli("container", "stop", c["container_id"], capture_output=True)
-        print(f"[fatk] stopped {c['container_id']} (started {c.get('start_time', '?')})"
+        # newer modal CLIs ask for confirmation and abort without a TTY unless --yes is given
+        r = modal_cli("container", "stop", "--yes", c["container_id"], capture_output=True, text=True)
+        if r.returncode:
+            print(f"[fatk] could not stop {c['container_id']}: {(r.stderr or r.stdout).strip().splitlines()[-1:]}",
+                  file=sys.stderr)
+            continue
+        print(f"[fatk] stopping {c['container_id']} (started {c.get('start_time', '?')})"
               + (" - it ran the previous version" if quiet else ""))
+    # confirm: stopping is asynchronous
+    for _ in range(15):
+        r = modal_cli("container", "list", "--json", capture_output=True, text=True)
+        try:
+            left = [c for c in json.loads(r.stdout) if c.get("app_name") == app_name()]
+        except ValueError:
+            break
+        if not left:
+            print("[fatk] all fatk containers stopped")
+            return
+        time.sleep(2)
+    print(f"[fatk] {len(left)} container(s) still shutting down; check with: modal container list")
 
 
 def mcp_cmd():
@@ -1260,7 +1295,12 @@ def build_cmd(argv):
 
 
 def main():
+    global DEBUG
     argv = sys.argv[1:]
+    if "--debug" in argv:
+        DEBUG = True
+        argv = [a for a in argv if a != "--debug"]
+        os.environ["FATK_DEBUG"] = "1"
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return
