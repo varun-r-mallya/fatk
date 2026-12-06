@@ -238,7 +238,7 @@ def sha256(path):
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
-          vmlinux_base: str = "", label: str = ""):
+          vmlinux_base: str = "", label: str = "", subdir: str = ""):
     # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
     # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
     ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
@@ -280,11 +280,23 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         # also look for drift (edited files) and strays (files not in the tree, e.g. a tool that wrote
         # into src); repair both. Cheap on a warm checkout: stat-only on local disk.
         g = f"GIT_INDEX_FILE={index} {git} --work-tree={src}"
+        # Directories where `fatk make -C <dir>` built (e.g. selftests) keep their untracked outputs, so those
+        # builds stay incremental; tracked files there are still verified.
+        try:
+            keep_dirs = [d for d in open(f"{root}/subdirs").read().split() if d]
+        except FileNotFoundError:
+            keep_dirs = []
+        if subdir and subdir not in keep_dirs:
+            keep_dirs.append(subdir)
+            open(f"{root}/subdirs", "w").write("\n".join(keep_dirs) + "\n")
+        ex = " ".join(f"-x {shlex.quote('/' + d + '/')}" for d in keep_dirs)
+        cex = " ".join(f"-e {shlex.quote('/' + d + '/')}" for d in keep_dirs)
         drift = subprocess.run(f"{g} update-index -q --refresh >/dev/null; {g} diff-files --name-only; "
-                               f"{g} ls-files -o --directory", shell=True, capture_output=True, text=True).stdout.split()
+                               f"{g} ls-files -o --directory {ex}", shell=True, capture_output=True,
+                               text=True).stdout.split()
         if drift:
             pr.say(f"[fatk] remote checkout drifted ({len(drift)} paths, e.g. {drift[0]}); restoring")
-            if pr.run(f"{g} checkout-index -a -f -q && {g} clean -fdxq", quiet=True):
+            if pr.run(f"{g} checkout-index -a -f -q && {g} clean -fdxq {cex}", quiet=True):
                 raise RuntimeError("could not restore the checkout")
         os.makedirs(obj, exist_ok=True)
         cfg, sent = f"{obj}/.config", f"{root}/config.sent"
@@ -324,8 +336,17 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             rc = pr.run(f"{mk} -j{ncpu} olddefconfig", quiet=True)
         sm.phase = "make:compile"
         user = " ".join(shlex.quote(a) for a in make_args) if make_args else f"-j{ncpu}"
-        pr.say(f"[fatk] make {user}")
-        rc = rc or pr.run(f"{mk} {user}")
+        if subdir:
+            # e.g. tools/testing/selftests/bpf: your args verbatim; KBUILD_OUTPUT points at this tree's kernel
+            # build so vmlinux (BTF) and test modules resolve. No CC override.
+            if not os.path.exists(f"{obj}/vmlinux"):
+                pr.say("[fatk] warning: no kernel build in this container (cold, or the kernel was built with/"
+                       "without --fast: separate containers); build the kernel first in the same mode")
+            pr.say(f"[fatk] make -C {subdir} {user}")
+            rc = rc or pr.run(f"KBUILD_OUTPUT={obj} make -C {src}/{shlex.quote(subdir)} {user}")
+        else:
+            pr.say(f"[fatk] make {user}")
+            rc = rc or pr.run(f"{mk} {user}")
         t_build = time.time()
         sm.phase = "artifacts"
         pr.say(f"[fatk] make {'ok' if not rc else f'failed ({rc})'} in {t_build - t_src:.0f}s")
@@ -341,6 +362,29 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src, n_obj=pr.n_obj, config_changed=changed_cfg,
                    build_time=ENV["KBUILD_BUILD_TIMESTAMP"])
         if rc:
+            return res
+
+        if subdir:
+            out = subprocess.run(f"{g} ls-files -o -z -- {shlex.quote(subdir)}", shell=True, capture_output=True).stdout
+            made = [f for f in out.decode(errors="replace").split("\0") if f]
+            made = [f for f in made if not ((f.endswith(".o") and not f.endswith(".bpf.o")) or f.endswith(".d")
+                                            or (os.path.basename(f).startswith(".") and f.endswith(".cmd")))]
+            hashes, send = {}, []
+            for f in made:
+                if os.path.isfile(f"{src}/{f}") and not os.path.islink(f"{src}/{f}"):
+                    hashes[f] = sha256(f"{src}/{f}")
+                    if have_hashes.get(f) != hashes[f]:
+                        send.append(f)
+            res["hashes"], res["sent"] = hashes, send
+            if send:
+                os.makedirs(f"{VOL}/out/fatk", exist_ok=True)
+                tarball = f"{VOL}/out/fatk/{jid}.tar.zst"
+                open(f"{root}/list-sub", "w").write("\n".join(send) + "\n")
+                res["rc"] = pr.run(f"tar -cf - -C {src} -T {root}/list-sub | zstd -q -T0 -3 -o {tarball}", quiet=True)
+                res["tarball"] = tarball[len(VOL) + 1:]
+                res["tar_bytes"] = os.path.getsize(tarball)
+            pr.say(f"[fatk] {len(send)}/{len(hashes)} files from {subdir} changed"
+                   + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB" if send else ""))
             return res
 
         # Artifacts in in-tree layout; .ko from modules.order (debug-stripped copies).

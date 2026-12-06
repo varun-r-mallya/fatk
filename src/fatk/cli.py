@@ -385,7 +385,10 @@ def local_hashes(tree, slot):
 
 
 def save_manifest(tree, slot, old, hashes):
-    m = {}
+    try:
+        m = json.load(open(manifest_path(slot)))  # keep entries from other builds (kernel vs -C subdir)
+    except (FileNotFoundError, ValueError):
+        m = {}
     for rel, h in hashes.items():
         p = os.path.join(tree, rel)
         if os.path.exists(p):
@@ -914,15 +917,38 @@ def parse_args(argv):
         else:
             die(f"unknown argument {a!r} (make args go after 'make'; see fatk --help)")
         i += 1
-    for a in o["make"]:
-        if a == "-C" or a.startswith("O="):
-            die("-C / O= are set by fatk (O= is the remote build dir)")
+    # -C: the tree root is a no-op; a subdirectory (e.g. tools/testing/selftests/bpf) is built there remotely.
+    args, i, o["cdir"] = [], 0, None
+    m = o["make"]
+    while i < len(m):
+        a = m[i]
+        if a in ("-C", "--directory") and i + 1 < len(m):
+            o["cdir"], i = m[i + 1], i + 2
+            continue
+        if a.startswith("--directory="):
+            o["cdir"] = a.split("=", 1)[1]
+        elif a.startswith("-C") and len(a) > 2:
+            o["cdir"] = a[2:]
+        elif a.startswith("O="):
+            die("O= is set by fatk (the remote build dir)")
+        else:
+            args.append(a)
+        i += 1
+    o["make"] = args
     return o
 
 
 def build_cmd(argv):
     o = parse_args(argv)
     tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd())
+    subdir = ""
+    if o["cdir"]:
+        d = os.path.realpath(o["cdir"])
+        rt = os.path.realpath(tree)
+        if d != rt:
+            if not d.startswith(rt + os.sep):
+                die(f"-C {o['cdir']} is outside the tree {tree}")
+            subdir = os.path.relpath(d, rt)
     if not is_kernel_tree(tree):
         die(f"{tree} doesn't look like a kernel tree")
     cfg_path = os.path.join(tree, ".config")
@@ -945,12 +971,13 @@ def build_cmd(argv):
     print(f"[fatk] {os.path.basename(tree)} @ {head[:12]}{' + local changes' if dirty else ''}, "
           f"bundle {len(bundle) / 1024:.0f} KiB vs {base[:12]}"
           f"{f' (fetched on Modal from {fetch_url} {fetch_ref})' if fetch_url else ''}")
-    print(f"[fatk] make {' '.join(o['make']) or '-j<nproc>'} on {cpu[0]:g}..{cpu[1]:g} cores, "
+    print(f"[fatk] make {('-C ' + subdir + ' ') if subdir else ''}{' '.join(o['make']) or '-j<nproc>'} on {cpu[0]:g}..{cpu[1]:g} cores, "
           f"{mem[0] // 1024}..{mem[1] // 1024} GiB (${cpu[0] * CPU_RATE + mem[0] / 1024 * MEM_RATE:.2f}/h floor, "
           "more while bursting)")
     if len(bundle) > 100 << 20:
         die("bundle over 100 MiB: large untracked files? add them to .gitignore")
-    eta = Eta(slot, o["make"], warm_s)
+    key = (["-C", subdir] if subdir else []) + o["make"]
+    eta = Eta(slot, key, warm_s)
     print(eta.banner())
     if o["dry"]:
         return
@@ -965,7 +992,7 @@ def build_cmd(argv):
               config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
               vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
-              label=head[:12] + ("+" if dirty else ""))
+              label=head[:12] + ("+" if dirty else ""), subdir=subdir)
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)
@@ -979,7 +1006,7 @@ def build_cmd(argv):
     if not res.get("missing_base"):
         save_known(known + [base, head])  # both are now in the remote object store
     if res.get("rc"):
-        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0}, slot, o["make"])
+        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0}, slot, key)
         print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
         print(billed.line())
         if o["profile"]:
@@ -999,7 +1026,7 @@ def build_cmd(argv):
             hashes["vmlinux"] = vh  # unchanged
     res["hashes"] = hashes
     prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
-                                                "download_mib": download.bytes / 2**20}, slot, o["make"])
+                                                "download_mib": download.bytes / 2**20}, slot, key)
     save_manifest(tree, slot, old, res.get("hashes", {}))
     vh = res.get("vmlinux_hash")
     if vh:
