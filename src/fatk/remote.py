@@ -20,6 +20,7 @@ import hashlib
 import resource
 import os
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -320,6 +321,15 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             cross = next((a.split("=", 1)[1] for a in make_args if a.startswith("CROSS_COMPILE=")), "")
             cc = f'CC="ccache {cross}gcc" HOSTCC="ccache gcc"'
         mk = f"make -C {src} O={obj} {cc}"
+        # Fail early and clearly if a requested cross compiler isn't in the image (kbuild only says
+        # "unknown C compiler" from deep inside olddefconfig).
+        cross = next((a.split("=", 1)[1] for a in make_args if a.startswith("CROSS_COMPILE=")), "")
+        llvm = any(a.startswith("LLVM=") and a != "LLVM=0" for a in make_args)
+        if cross and not llvm and not shutil.which(f"{cross}gcc", path=ENV["PATH"]):
+            pkg = os.path.basename(cross).rstrip("-") + "-gcc"
+            raise RuntimeError(f"{cross}gcc is not installed on the build image. Add it with "
+                               f'[image] extra_packages = "{pkg}" in ~/.config/fatk/config.toml '
+                               "(fatk redeploys automatically), or build with LLVM=1")
         # Delta base for vmlinux: the build the client has now. A warm container still holds it in out/
         # (its hash was recorded last time); it is copied away because make replaces it.
         basef = f"{root}/vmlinux.base"
