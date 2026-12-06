@@ -323,6 +323,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             # Restore the last build state of this tree: the build continues incrementally instead of cold.
             sm.phase = "restore"
             t = time.time()
+            os.makedirs("/build", exist_ok=True)  # a fresh container has no /build yet
             if pr.run(f"zstd -dc {snap_path(slot)} | tar -C /build -xf -", quiet=True) == 0:
                 warm = os.path.exists(index)
                 pr.say(f"[fatk] restored the last build of this tree from the Volume in {time.time() - t:.0f}s "

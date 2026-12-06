@@ -671,13 +671,15 @@ def init_cmd(argv):
     print("\n[4/4] Containers")
     b = cfg["build"]
     print(f"  build: request {b['cpu']} cores / {b['mem_mib'] // 1024} GiB, limit {b['cpu_max']} cores / "
-          f"{b['mem_max_mib'] // 1024} GiB, warm {b['warm_seconds']} s after a build")
+          f"{b['mem_max_mib'] // 1024} GiB, warm {b['warm_seconds']} s after a build, "
+          f"linker {b.get('linker', 'lld')}")
     if not ask("keep these?", True, yes):
         b["cpu"] = ask("cores requested (billed minimum)", b["cpu"], yes)
         b["cpu_max"] = ask("cores limit (burst ceiling)", b["cpu_max"], yes)
         b["mem_mib"] = ask("memory requested, MiB", b["mem_mib"], yes)
         b["mem_max_mib"] = ask("memory limit, MiB (OOM above)", b["mem_max_mib"], yes)
         b["warm_seconds"] = ask("seconds to stay warm after a build", b["warm_seconds"], yes)
+        b["linker"] = ask("kernel linker: lld (multithreaded) or bfd (GNU ld)", b.get("linker", "lld"), yes)
     cfg["image"]["extra_packages"] = ask("extra Arch packages for the image (space separated)",
                                          cfg["image"]["extra_packages"], yes)
     save_config(cfg)
