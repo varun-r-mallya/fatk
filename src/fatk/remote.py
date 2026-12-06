@@ -443,12 +443,25 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         subprocess.run(["rm", "-rf", stage])
         mo = f"{obj}/modules.order"
         if os.path.exists(mo):
+            # llvm-strip handles every architecture; host binutils' strip can't read e.g. riscv objects.
+            strips = [x for x in (shutil.which("llvm-strip", path=ENV["PATH"]),
+                                  shutil.which(f"{cross}strip", path=ENV["PATH"]) if cross else None,
+                                  shutil.which("strip", path=ENV["PATH"])) if x]
+            unstripped = 0
             for l in open(mo).read().split():
                 ko = l[:-2] + ".ko" if l.endswith(".o") else l
                 if os.path.exists(f"{obj}/{ko}"):
                     os.makedirs(os.path.dirname(f"{stage}/{ko}"), exist_ok=True)
-                    subprocess.run(["strip", "--strip-debug", "-o", f"{stage}/{ko}", f"{obj}/{ko}"], check=True)
+                    for st in strips:
+                        if subprocess.run([st, "--strip-debug", "-o", f"{stage}/{ko}", f"{obj}/{ko}"],
+                                          capture_output=True).returncode == 0:
+                            break
+                    else:  # never lose a finished build over stripping: ship it unstripped
+                        shutil.copy2(f"{obj}/{ko}", f"{stage}/{ko}")
+                        unstripped += 1
                     files.append(ko)
+            if unstripped:
+                pr.say(f"[fatk] {unstripped} module(s) could not be stripped; sent unstripped")
         if open(cfg, "rb").read() != config:
             os.makedirs(stage, exist_ok=True)
             subprocess.run(["cp", cfg, f"{stage}/.config.fatk"], check=True)
