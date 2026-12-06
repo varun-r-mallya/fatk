@@ -286,7 +286,8 @@ def snapshot_after(slot, wanted, sync, pr, res):
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
           vmlinux_base: str = "", label: str = "", subdir: str = "", overlay: str = "",
-          snapshot: bool = True, snapshot_sync: bool = False, clean: bool = False, no_ccache: bool = False):
+          snapshot: bool = True, snapshot_sync: bool = False, clean: bool = False, no_ccache: bool = False,
+          linker: str = "lld"):
     # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
     # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
     ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
@@ -399,6 +400,11 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         else:
             cross = next((a.split("=", 1)[1] for a in make_args if a.startswith("CROSS_COMPILE=")), "")
             cc = f'CC="ccache {cross}gcc" HOSTCC="ccache gcc"'
+        # Linker: ld.lld by default (multithreaded; the serial vmlinux links dominate warm builds), unless the
+        # user picked one (LD=, or LLVM=1 which already means lld). [build] linker = "bfd" turns this off.
+        if (linker == "lld" and not any(a.startswith(("LD=", "LLVM=")) for a in make_args)
+                and shutil.which("ld.lld", path=ENV["PATH"])):
+            cc += " LD=ld.lld"
         mk = f"make -C {src} O={obj} {cc}"
         # Fail early and clearly if a requested cross compiler isn't in the image (kbuild only says
         # "unknown C compiler" from deep inside olddefconfig).

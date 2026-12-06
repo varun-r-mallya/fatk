@@ -44,6 +44,9 @@ overwritten; if olddefconfig changed it remotely, the result lands in .config.fa
 Build state (checkout + objects) is snapshotted to the Volume after each build ([build] snapshot), so a
 cold container restores it and builds incrementally instead of from scratch.
 
+Kernel builds link with ld.lld (multithreaded) unless you pass LD= or LLVM=, or set [build] linker = "bfd".
+Switching linkers changes kernel config symbols, so the first build after a switch recompiles everything.
+
 Container: a (request, limit) of cores/memory from the config (default 4..64 cores, 4..128 GiB) that
 stays warm 30 min after a build, so recompiles after reading a patch are still incremental. Modal
 bills max(request, actual use): idle and serial phases cost only the small request (~$0.22/h).
@@ -79,7 +82,7 @@ LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
 DEFAULTS = {
     "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
     "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 1800,
-              "download_vmlinux": True, "snapshot": True},
+              "download_vmlinux": True, "snapshot": True, "linker": "lld"},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": "", "overlay": ""},
@@ -1061,6 +1064,9 @@ def build_cmd(argv):
     print(f"[fatk] {os.path.basename(tree)} @ {head[:12]}{' + local changes' if dirty else ''}, "
           f"bundle {len(bundle) / 1024:.0f} KiB vs {base[:12]}"
           f"{f' (fetched on Modal from {fetch_url} {fetch_ref})' if fetch_url else ''}")
+    lnk = CFG["build"].get("linker", "lld")
+    if not subdir and lnk == "lld" and not any(a.startswith(("LD=", "LLVM=")) for a in o["make"]):
+        print("[fatk] linking with ld.lld ([build] linker = \"bfd\" for GNU ld)")
     print(f"[fatk] make {('-C ' + subdir + ' ') if subdir else ''}{' '.join(o['make']) or '-j<nproc>'} on {cpu[0]:g}..{cpu[1]:g} cores, "
           f"{mem[0] // 1024}..{mem[1] // 1024} GiB (${cpu[0] * CPU_RATE + mem[0] / 1024 * MEM_RATE:.2f}/h floor, "
           "more while bursting)")
@@ -1085,7 +1091,8 @@ def build_cmd(argv):
               vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
               label=head[:12] + ("+" if dirty else ""), subdir=subdir, overlay=overlay,
               snapshot=bool(CFG["build"].get("snapshot", True)), snapshot_sync=o["fast"],
-              clean=o["clean"] or os.path.exists(clean_marker(slot)), no_ccache=o["no_ccache"])
+              clean=o["clean"] or os.path.exists(clean_marker(slot)), no_ccache=o["no_ccache"],
+              linker=str(CFG["build"].get("linker", "lld")))
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)

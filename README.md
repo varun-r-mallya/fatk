@@ -129,7 +129,9 @@ are refused unless `allow_fast` is set.
    a tree fetches its base on Modal from the branch's upstream remote.
 3. **Checkout.** The remote updates its checkout with a one-way `read-tree`, so only files whose content
    changed are rewritten. It then verifies the checkout against the snapshot and repairs any drift.
-4. **Build.** It runs `make O=<build dir>` with ccache on a Modal Volume. `.config` is sent on every
+4. **Build.** It runs `make O=<build dir>` with ccache on a Modal Volume, linking with `ld.lld` unless you
+   pass `LD=` or `LLVM=`, or set `[build] linker = "bfd"`. A linker switch changes kernel config symbols,
+   so the first build after one recompiles everything. `.config` is sent on every
    build, and `olddefconfig` runs only when it changed.
 5. **Snapshot of the build state.** After a build, the checkout and object files are archived to the Volume,
    in the background for normal builds and before returning for `--fast` builds. A cold container
@@ -206,6 +208,7 @@ mem_max_mib = 131072
 warm_seconds = 1800       # how long a container stays warm after a build
 download_vmlinux = true
 snapshot = true           # archive build state to the Volume so cold builds stay incremental
+linker = "lld"            # kernel builds link with ld.lld; "bfd" keeps GNU ld
 
 [llvm]
 enabled = true
