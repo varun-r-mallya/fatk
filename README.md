@@ -177,8 +177,8 @@ bzImage 41 MiB), gcc 16. Smaller configurations cost less.
 
 ### Monthly budget
 
-The figures below assume a $30 monthly credit (the amount reported for Modal's Starter plan; check
-yours at modal.com/pricing) and a 30-day month.
+The figures below assume Modal's Starter plan, which includes $30 of compute per month, 1 TiB of egress
+and 1 TiB of Volume storage **[docs]**, and a 30-day month.
 
 | Usage pattern | Unit cost | Builds/month | Builds/day |
 |---|---|---|---|
@@ -190,6 +190,18 @@ yours at modal.com/pricing) and a 30-day month.
 
 The last two rows depend on the warm-rebuild **[guess]**. Idle time is the largest component, about
 two thirds of the daily session. A lower request and `fatk --release` stretch the budget most.
+
+### Spending limits
+
+Usage beyond the Starter credit is charged to your card; it does not stop by itself **[docs]**.
+
+- **Hard caps, enforced by Modal.** Set a **Workspace budget** (cap on all usage) or a **spend limit**
+  (cap on out-of-pocket charges after credits) on Modal's Usage & Billing page. When the spend limit is
+  reached, Modal stops workloads that would cost money **[docs]**.
+- **fatk's own guard.** With `[budget] monthly_usd`, paid fatk commands refuse to start once the
+  workspace's metered usage this month reaches that amount, and warn from 80%. Pass `--over-budget` to
+  override for one run. MCP clients can't override it. `fatk --cost` shows the current usage against the
+  budget.
 
 ## Configuration
 
@@ -219,6 +231,9 @@ upstream = "https://github.com/llvm/llvm-project.git"   # empty: pull from repo 
 upstream_branch = "main"
 targets = "X86;BPF;AArch64;RISCV"
 projects = "clang"
+
+[budget]
+monthly_usd = 30.0        # 0 = off; paid commands stop once this month's metered usage reaches it
 
 [image]
 extra_packages = ""       # extra Arch Linux packages, e.g. "riscv64-linux-gnu-gcc"

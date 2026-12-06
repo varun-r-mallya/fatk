@@ -8,6 +8,7 @@
                                 container stops 1 min after (~$3.5/h while it runs)
   fatk --get-vmlinux            fetch the last build's vmlinux now (for gdb, crash, bpftool, selftests)
   fatk -n                       show what would be sent; starts nothing
+  fatk --over-budget ...        run even though [budget] monthly_usd is reached
   fatk --clean ...              build from an empty build dir (no warm state, no snapshot); ccache still used
   fatk --no-ccache ...          compile every file for real; fresh results replace the ccache entries
   fatk --get-build [DIR] [-y]   download the last successful build's whole build dir (all .o, unstripped
@@ -90,6 +91,7 @@ DEFAULTS = {
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": "", "overlay": ""},
     "mcp": {"enabled": False, "allow_fast": False},
+    "budget": {"monthly_usd": 0.0, "warn_fraction": 0.8},
 }
 
 CFG = None      # merged config
@@ -270,6 +272,27 @@ class Billed:
                 f"still accrues, and other use of the app meanwhile is counted too. fatk --cost for totals")
 
 
+def budget_check(force=False):
+    """[budget] monthly_usd: refuse paid commands once the workspace's metered usage this month (before
+    credits) reaches it; warn from warn_fraction on. 0 disables. Modal's own Workspace budget / spend limit
+    (Usage & Billing page) is the server-side hard cap; this is fatk's early stop."""
+    b = CFG.get("budget", {})
+    limit = float(b.get("monthly_usd") or 0)
+    if limit <= 0:
+        return
+    import modal
+    try:
+        used = float(modal.Workspace.from_context().billing.summary().metered_cost)
+    except Exception as e:
+        print(f"[fatk] budget check skipped (billing API: {e})", file=sys.stderr)
+        return
+    if used >= limit and not force:
+        die(f"monthly budget reached: ${used:.2f} metered of ${limit:.2f} ([budget] monthly_usd). "
+            "Raise it in the config or pass --over-budget for this run.")
+    if used >= limit * float(b.get("warn_fraction", 0.8)):
+        print(f"[fatk] warning: ${used:.2f} of your ${limit:.2f} monthly budget used", file=sys.stderr)
+
+
 def cost_line(res, cpu_req, mem_req_mib, egress_bytes=0, warm_s=0, tag="fatk"):
     """Estimate: billed CPU = max(request, use). Process time is in threads; Modal's core = 2 threads.
     Memory is counted at the request (use above it is not measured), so this is a lower bound."""
@@ -304,6 +327,9 @@ def cost_cmd():
         sm = ws.billing.summary()
         print(f"this month: metered ${float(sm.metered_cost):.2f}, billed ${float(sm.billed_cost):.2f} "
               "(billed = after credits)")
+        lim = float(CFG.get("budget", {}).get("monthly_usd") or 0)
+        print(f"fatk budget: ${lim:.2f}/month ({float(sm.metered_cost) / lim * 100:.0f}% used)" if lim else
+              "fatk budget: off ([budget] monthly_usd)")
     except Exception as e:
         print(f"monthly summary unavailable: {e}")
 
@@ -696,6 +722,7 @@ def init_cmd(argv):
         print("config saved; rerun fatk --init (or just fatk) later")
         return
     setup()
+    budget_check()
     for d in ("known", "deployed", "manifest"):  # describe the old remote state
         p = os.path.join(CACHE, d)
         shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else (os.path.exists(p) and os.unlink(p))
@@ -716,6 +743,8 @@ def init_cmd(argv):
 # ---------------------------------------------------------------- other commands
 
 def tool_cmd(arg):
+    if arg == "--update-clang":
+        budget_check()
     deploy_if_needed()
     if arg in ("--versions", "--targets"):
         print(fn("info").remote(arg[2:]), end="")
@@ -739,6 +768,7 @@ def tool_cmd(arg):
 
 
 def shell_cmd():
+    budget_check()
     deploy_if_needed()
     q = progress_queue()
     jid = f"s{time.time_ns()}"
@@ -1050,7 +1080,8 @@ def profile_cmd(argv):
 
 def parse_args(argv):
     o = {"verbose": False, "vmlinux": bool(CFG["build"].get("download_vmlinux", True)), "dry": False,
-         "upstream": None, "make": [], "profile": False, "fast": False, "clean": False, "no_ccache": False}
+         "upstream": None, "make": [], "profile": False, "fast": False, "clean": False, "no_ccache": False,
+         "over_budget": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -1067,6 +1098,8 @@ def parse_args(argv):
             o["fast"] = True
         elif a == "--clean":
             o["clean"] = True
+        elif a == "--over-budget":
+            o["over_budget"] = True
         elif a == "--no-ccache":
             o["no_ccache"] = True
         elif a == "--no-vmlinux":
@@ -1151,6 +1184,7 @@ def build_cmd(argv):
         return
 
     import modal
+    budget_check(o["over_budget"])
     deploy_if_needed()
     overlay = sync_overlay()
     f = fn("build").with_options(cpu=cpu, memory=mem, **({"scaledown_window": warm_s} if o["fast"] else {}))
