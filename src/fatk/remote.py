@@ -323,6 +323,15 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
     if clean and os.path.exists(root):
         pr.say("[fatk] --clean: discarding this tree's build directory in this container")
         subprocess.run(["rm", "-rf", root])
+    elif os.path.exists(root) and not os.path.exists(index):
+        # an earlier build here was interrupted before its first checkout finished: start over
+        pr.say("[fatk] discarding a half-finished build directory from an interrupted build")
+        subprocess.run(["rm", "-rf", root])
+    # One build runs per container at a time, so a lock left in this tree's slot is stale (an interrupted
+    # git process from a cancelled build).
+    if os.path.exists(f"{index}.lock"):
+        os.unlink(f"{index}.lock")
+        pr.say("[fatk] removed a stale git lock from an interrupted build")
     warm = os.path.exists(index)
     try:
         pr.say(f"[fatk] {'warm' if warm else 'cold'} container, {ncpu} threads")
