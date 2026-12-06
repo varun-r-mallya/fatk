@@ -235,6 +235,13 @@ collected for x86 (`bzImage`), riscv and arm64 (`Image`, `Image.gz`).
   commit instead.
 - Your source code is uploaded to your own Modal workspace.
 
+## Claude Code skill
+
+The repository ships a [Claude Code](https://claude.com/claude-code) skill,
+`.claude/skills/fatk-setup`. It guides an agent through installation, tree checks, troubleshooting and
+cost tuning. It loads automatically when Claude Code runs inside this repository. To use it elsewhere,
+copy the directory into `~/.claude/skills/`.
+
 ## Development
 
 ```sh
