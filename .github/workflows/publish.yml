@@ -16,7 +16,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Tag must match the package version
         run: |
           v=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/fatk/__init__.py)
