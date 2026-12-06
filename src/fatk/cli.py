@@ -962,7 +962,8 @@ def build_cmd(argv):
     kw = dict(slot=slot, base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=bundle, commit=commit,
               config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
-              vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "")
+              vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
+              label=head[:12] + ("+" if dirty else ""))
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)
@@ -1017,6 +1018,8 @@ def build_cmd(argv):
         profile_report(prof)
     print(f"[fatk] done in {time.time() - t0:.0f}s (src {res.get('src_s', 0):.0f}s, "
           f"make {res.get('build_s', 0):.0f}s). Boot: vng -r .")
+    print(f"[fatk] in the guest, /proc/version shows kbuild@fatk-{head[:12]}{'+' if dirty else ''} and the build time "
+          f"{res.get('build_time', '')}".rstrip())
 
 
 def main():

@@ -237,7 +237,11 @@ def sha256(path):
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
-          vmlinux_base: str = ""):
+          vmlinux_base: str = "", label: str = ""):
+    # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
+    # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
+    ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
+    ENV["KBUILD_BUILD_TIMESTAMP"] = time.strftime("%a %b %d %H:%M:%S UTC %Y", time.gmtime())
     sm = Sampler()
     pr = Progress(jid, verbose, sampler=sm)
     t0 = time.time()
@@ -329,7 +333,8 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         else:
             pr.say("[fatk] this build: no compiler calls (nothing changed for make)")
         res["ccache"] = {"hits": hits, "misses": miss}
-        res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src, n_obj=pr.n_obj, config_changed=changed_cfg)
+        res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src, n_obj=pr.n_obj, config_changed=changed_cfg,
+                   build_time=ENV["KBUILD_BUILD_TIMESTAMP"])
         if rc:
             return res
 
