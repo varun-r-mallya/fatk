@@ -54,12 +54,19 @@ def progress_queue():
     return modal.Queue.from_name(PROGRESS_Q, create_if_missing=True)
 
 
-def run_build(fn, q, kw, verbose, eta=None, start_timeout=None, cpu=None):
-    """Spawn the remote call and stream its progress. With start_timeout, give up (cancel, return
-    {"not_started": True}) if no container has started by then, e.g. when Modal lacks capacity."""
+def run_build(fn, q, kw, eta=None, start_timeout=None, cpu=None):
+    """Spawn the remote call and stream its progress lines (annotated by `eta`). Returns the remote result
+    dict plus "client_t_first": when the first progress line arrived (None if none did). With
+    start_timeout, gives up (cancels, returns {"not_started": True}) if no container has started by then,
+    e.g. when Modal lacks capacity."""
     import modal
-    run_build.t_first = None
+    t_first = None
     t_spawn = time.time()
+
+    def result(res):
+        res["client_t_first"] = t_first
+        return res
+
     call = fn.spawn(**kw)
     done = False
     next_note = 20
@@ -76,13 +83,13 @@ def run_build(fn, q, kw, verbose, eta=None, start_timeout=None, cpu=None):
                 items = q.get_many(500, block=True, timeout=5, partition=kw["jid"])
             except queue.Empty:
                 items = []
-            if items and not getattr(run_build, "t_first", None):
-                run_build.t_first = time.time()
-            if not run_build.t_first:
+            if items and not t_first:
+                t_first = time.time()
+            if not t_first:
                 waited = time.time() - t_spawn
                 if start_timeout and waited > start_timeout:
                     call.cancel()
-                    return {"not_started": True}
+                    return result({"not_started": True})
                 if waited > next_note:
                     print(f"[fatk] waiting {waited:.0f}s for Modal to start a container"
                           + (f" ({cpu:g} cores requested)" if cpu else "")
@@ -95,13 +102,12 @@ def run_build(fn, q, kw, verbose, eta=None, start_timeout=None, cpu=None):
                 print(eta.annotate(it) if eta and isinstance(it, str) else it, flush=True)
             if not items:
                 try:
-                    res = call.get(timeout=0)
-                    return res  # finished without a sentinel (should not happen)
+                    return result(call.get(timeout=0))  # finished without a sentinel (should not happen)
                 except (TimeoutError, modal.exception.OutputExpiredError):
                     pass
                 except Exception as e:  # container crash, cancel, ...
                     die(f"remote build failed: {e}", 1)
-        return call.get(timeout=120)
+        return result(call.get(timeout=120))
     finally:
         signal.signal(signal.SIGINT, old)
 

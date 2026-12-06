@@ -1,7 +1,5 @@
 """`fatk [make ...]`: snapshot the tree, send it, build remotely, bring the artifacts back."""
-import hashlib
 import os
-import re
 import sys
 import time
 
@@ -9,7 +7,8 @@ from . import context as ctx
 from .artifacts import clean_marker, download, download_vmlinux, local_hashes, save_manifest, sync_overlay
 from .billing import Billed, budget_check, cost_line
 from .context import CPU_RATE, MEM_RATE, die, sizing
-from .gitops import is_kernel_tree, load_known, make_bundle, nearest_known, save_known, ship_commit, upstream_base, git
+from .gitops import (git, is_kernel_tree, load_known, make_bundle, nearest_known, save_known, ship_commit, slot_for,
+                     upstream_base)
 from .profiles import Eta, profile_report, save_profile
 from .remote_ops import deploy_if_needed, fn, progress_queue, run_build
 from .usage import HELP
@@ -89,7 +88,7 @@ def build_cmd(argv):
     cfg_path = os.path.join(tree, ".config")
     if not os.path.exists(cfg_path):
         die(f"no {cfg_path}: configure locally first (e.g. make defconfig / vng --kconfig)")
-    slot = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
+    slot = slot_for(tree)
 
     commit, dirty = ship_commit(tree)
     head = git("rev-parse", "HEAD", cwd=tree)
@@ -138,7 +137,7 @@ def build_cmd(argv):
               linker=str(ctx.CFG["build"].get("linker", "lld")))
     t0 = time.time()
     billed = Billed()
-    res = run_build(f, q, kw, o["verbose"], eta, start_timeout=120 if o["fast"] else None, cpu=cpu[0])
+    res = run_build(f, q, kw, eta, start_timeout=120 if o["fast"] else None, cpu=cpu[0])
     if res.get("not_started"):
         # --fast reserves 64 cores; when Modal can't place that quickly, fall back to the normal request
         cpu, mem = sizing()
@@ -147,41 +146,43 @@ def build_cmd(argv):
               f"({cpu[0]:g}..{cpu[1]:g} cores) instead", flush=True)
         f = fn("build").with_options(cpu=cpu, memory=mem)
         kw.update(jid=f"j{time.time_ns()}", snapshot_sync=False)
-        res = run_build(f, q, kw, o["verbose"], eta, cpu=cpu[0])
+        res = run_build(f, q, kw, eta, cpu=cpu[0])
     if res.get("missing_base") and not fetch_url:
         print("[fatk] build machine lost that base (new Volume/account?); retrying from upstream")
         save_known([])
         base, fetch_url, fetch_ref = upstream_base(tree, o["upstream"])
         kw.update(base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=make_bundle(tree, commit, base),
                   jid=f"j{time.time_ns()}")
-        res = run_build(f, q, kw, o["verbose"], eta)
+        res = run_build(f, q, kw, eta)
     if not res.get("missing_base"):
         save_known(known + [base, head])  # both are now in the remote object store
     if res.get("rc") == 0 and os.path.exists(clean_marker(slot)):
         os.unlink(clean_marker(slot))
     if res.get("rc"):
-        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0}, slot, key)
+        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (res.get("client_t_first") or t0) - t0}, slot, key)
         print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
         print(billed.line())
         if o["profile"]:
             profile_report(prof)
         die(f"build failed after {time.time() - t0:.0f}s", 1)
-    download.bytes, download.secs = 0, 0.0
-    t_start = (run_build.t_first or t0) - t0
+    dl_bytes, dl_secs = 0, 0.0
+    t_start = (res.get("client_t_first") or t0) - t0
     if res.get("tarball"):
-        download(vol, tree, res)
+        dl_bytes, dl_secs = download(vol, tree, res)
     hashes = dict(res.get("hashes", {}))
     vh = res.get("vmlinux_hash")
     if vh and o["vmlinux"]:
         if res.get("vmlinux_file"):
-            if download_vmlinux(vol, tree, res):
+            ok, n, secs = download_vmlinux(vol, tree, res)
+            dl_bytes, dl_secs = dl_bytes + n, dl_secs + secs
+            if ok:
                 hashes["vmlinux"] = vh
         elif old.get("vmlinux") == vh:
             hashes["vmlinux"] = vh  # unchanged
     res["hashes"] = hashes
-    prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
-                                                "download_mib": download.bytes / 2**20}, slot, key)
-    save_manifest(tree, slot, old, res.get("hashes", {}))
+    prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": dl_secs,
+                                                "download_mib": dl_bytes / 2**20}, slot, key)
+    save_manifest(tree, slot, res.get("hashes", {}))
     vh = res.get("vmlinux_hash")
     if vh:
         open(os.path.join(ctx.CACHE, "manifest", slot + ".vmlinux"), "w").write(vh)
@@ -195,7 +196,7 @@ def build_cmd(argv):
                       "one); fatk --get-vmlinux replaces it")
     if ".config.fatk" in res.get("sent", []):
         print("[fatk] note: olddefconfig changed your config remotely; see .config.fatk (your .config untouched)")
-    print(cost_line(res, cpu[0], mem[0], download.bytes, warm_s=warm_s))
+    print(cost_line(res, cpu[0], mem[0], dl_bytes, warm_s=warm_s))
     print(billed.line(settle=10))
     if o["profile"]:
         profile_report(prof)

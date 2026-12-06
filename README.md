@@ -283,6 +283,24 @@ uv tool install --editable .
 uvx ruff check src
 ```
 
+Code layout (`src/fatk/`):
+
+| Module | Role |
+|---|---|
+| `cli.py` | entry point; dispatches the top-level switch |
+| `usage.py` | `--help` text |
+| `context.py` | config, per-account cache paths, `die`/`debug`, the `modal` CLI wrapper |
+| `build.py` | the build command: snapshot, send, build remotely, bring artifacts back |
+| `gitops.py` | working-tree snapshot commit, bundle, known bases, tree checks |
+| `remote_ops.py` | deploy, remote calls with streamed progress, container stop |
+| `artifacts.py` | artifact manifest, streamed downloads (tarball, vmlinux delta), overlay upload |
+| `billing.py` | cost estimates, billed cost, budget guard, `--cost` |
+| `profiles.py` | saved profiles, `--profile` report, ETA |
+| `commands.py` | `--init`, `--shell`, `--get-build`, `--log`, `--forget`, `--get-vmlinux`, `--mcp` |
+| `mcp_server.py` | optional MCP server |
+| `color.py` | terminal colours |
+| `remote.py` | the Modal app (runs on the build machine) |
+
 Releases are published to PyPI by GitHub Actions with trusted publishing. Bump `__version__` in
 `src/fatk/__init__.py`, then push a matching `vX.Y.Z` tag.
 

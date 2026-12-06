@@ -1,9 +1,9 @@
 """The non-build commands: --init, --versions/--targets/--update-clang, --shell, --get-build, --log,
 --forget, --get-vmlinux and --mcp."""
-import hashlib
 import json
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
@@ -128,7 +128,7 @@ def init_cmd(argv):
         llvm = {k: lv[k] for k in ("repo", "branch", "upstream", "targets", "projects")}
         llvm["build"] = build_now
     billed = Billed("init")
-    res = run_build(fn("init_remote"), progress_queue(), {"jid": f"i{time.time_ns()}", "llvm": llvm}, False)
+    res = run_build(fn("init_remote"), progress_queue(), {"jid": f"i{time.time_ns()}", "llvm": llvm})
     print(cost_line(res, 8, 16384, tag="init"))
     print(billed.line())
     if res.get("rc"):
@@ -154,8 +154,7 @@ def tool_cmd(arg):
         return
     billed = Billed("llvm")
     res = run_build(fn("llvm_update"), progress_queue(),
-                    {"jid": f"l{time.time_ns()}", "branch": lv["branch"], "upstream_branch": lv["upstream_branch"]},
-                    False)
+                    {"jid": f"l{time.time_ns()}", "branch": lv["branch"], "upstream_branch": lv["upstream_branch"]})
     print(cost_line(res, 32, 32768, tag="llvm"))
     print(billed.line())
     sys.exit(1 if res.get("rc") else 0)
@@ -206,8 +205,8 @@ def get_build_cmd(argv):
         return
     os.makedirs(dest, exist_ok=True)
     t = time.time()
-    p = subprocess.Popen(["bash", "-c", f"zstd -dcq | tar -C {shlex_quote(dest)} -xf - --strip-components=2 "
-                         f"{shlex_quote(slot + '/out')}"], stdin=subprocess.PIPE)
+    p = subprocess.Popen(["bash", "-c", f"zstd -dcq | tar -C {shlex.quote(dest)} -xf - --strip-components=2 "
+                         f"{shlex.quote(slot + '/out')}"], stdin=subprocess.PIPE)
     n, last = 0, 0.0
     try:
         for chunk in vol.read_file(f"snap/{slot}.tar.zst"):
@@ -232,11 +231,6 @@ def get_build_cmd(argv):
               "saving, or the latest build failed); it is from the previous successful one")
     print(f"[fatk] build dir in {dest} ({time.time() - t:.0f}s). In gdb:\n"
           f"  set substitute-path /build/{slot}/src {tree}")
-
-
-def shlex_quote(x):
-    import shlex
-    return shlex.quote(x)
 
 
 def log_cmd(argv):
@@ -296,11 +290,7 @@ def get_vmlinux_cmd():
     p.stdin.close()
     if p.wait():
         die("decompressing vmlinux failed", 1)
-    h = hashlib.sha256()
-    with open(tmp, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    if h.hexdigest() != remote_h:
+    if file_sha256(tmp) != remote_h:
         os.unlink(tmp)
         die("vmlinux checksum mismatch; try again", 1)
     os.replace(tmp, os.path.join(tree, "vmlinux"))

@@ -31,7 +31,7 @@ def local_hashes(tree, slot):
     return ok
 
 
-def save_manifest(tree, slot, old, hashes):
+def save_manifest(tree, slot, hashes):
     try:
         m = json.load(open(manifest_path(slot)))  # keep entries from other builds (kernel vs -C subdir)
     except (FileNotFoundError, ValueError):
@@ -46,6 +46,7 @@ def save_manifest(tree, slot, old, hashes):
 
 
 def download(vol, tree, res):
+    """Stream the artifact tarball into the tree. Returns (bytes transferred, seconds)."""
     t = time.time()
     p = subprocess.Popen(f"zstd -dcq | tar -C {tree!r} -xf -", shell=True, stdin=subprocess.PIPE)
     n = 0
@@ -60,8 +61,8 @@ def download(vol, tree, res):
     except Exception:
         pass
     dt = time.time() - t
-    download.bytes, download.secs = download.bytes + n, download.secs + dt
     print(f"[fatk] downloaded {n / 2**20:.0f} MiB in {dt:.0f}s ({n / 2**20 / max(dt, 0.1):.1f} MiB/s)")
+    return n, dt
 
 
 def file_sha256(path):
@@ -74,7 +75,7 @@ def file_sha256(path):
 
 def download_vmlinux(vol, tree, res):
     """Stream the vmlinux delta (against the tree's current vmlinux) or full copy through zstd as it
-    arrives, verify the checksum, then swap it in. Returns True on success."""
+    arrives, verify the checksum, then swap it in. Returns (ok, bytes transferred, seconds)."""
     t, mode = time.time(), res["vmlinux_mode"]
     dst, tmp = os.path.join(tree, "vmlinux"), os.path.join(tree, ".vmlinux.fatk.tmp")
     cmd = ["zstd", "-dqf", "--long=31", "-o", tmp] + (["--patch-from=" + dst] if mode == "delta" else [])
@@ -96,13 +97,12 @@ def download_vmlinux(vol, tree, res):
         if os.path.exists(tmp):
             os.unlink(tmp)
         print("[fatk] vmlinux transfer failed verification; fatk --get-vmlinux fetches the stored copy")
-        return False
+        return False, n, time.time() - t
     os.replace(tmp, dst)
     dt = time.time() - t
-    download.bytes, download.secs = download.bytes + n, download.secs + dt
     print(f"[fatk] vmlinux: {mode}, {n / 2**20:.0f} MiB transferred for {os.path.getsize(dst) / 2**20:.0f} MiB "
           f"in {dt:.0f}s, checksum ok")
-    return True
+    return True, n, dt
 
 
 def sync_overlay():

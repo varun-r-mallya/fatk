@@ -157,7 +157,12 @@ def check_tree(tree, override=None):
     return ok
 
 
+def slot_for(tree):
+    """The build machine's per-tree directory name: readable basename plus a hash of the absolute path."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
+
+
 def tree_and_slot():
     tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd())
-    return tree, re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
+    return tree, slot_for(tree)
 
