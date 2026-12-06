@@ -70,9 +70,11 @@ class Sampler:
     """Every `every` s: busy CPU threads (from /proc/stat), memory in use, and the current phase.
     The client turns this into a cost-per-phase profile and what-if costs for other requests."""
 
-    # make output lines that start a new phase (checked in order, first match wins)
-    MARKERS = [("  LD      vmlinux.o", "link"), ("  GEN     .vmlinux", "link"), ("  MODPOST", "modules"),
-               ("  LD [M]", "modules"), ("  AS      arch/x86/boot", "bzImage"), ("  BUILD   arch/x86/boot", "bzImage")]
+    # make output lines that move to a later phase (phases only move forward; with -j they overlap,
+    # so this is approximate). compile -> link (vmlinux.o, modpost, BTF, kallsyms) -> bzImage.
+    MARKERS = [("  LD      vmlinux.o", "link"), ("  MODPOST", "link"), ("  BTF ", "link"), ("  KSYMS", "link"),
+               ("  OBJCOPY arch/x86/boot/compressed/vmlinux.bin", "bzImage"), ("  RELOCS  arch/x86/boot", "bzImage")]
+    RANK = {"make:compile": 0, "make:link": 1, "make:bzImage": 2}
 
     def __init__(self, every=2.0):
         self.every, self.phase, self.samples, self.t0 = every, "setup", [], time.time()
@@ -110,7 +112,7 @@ class Sampler:
     def line(self, line):
         if self.phase.startswith("make"):
             for prefix, ph in self.MARKERS:
-                if line.startswith(prefix):
+                if line.startswith(prefix) and self.RANK.get("make:" + ph, 0) > self.RANK.get(self.phase, 0):
                     self.phase = "make:" + ph
                     break
 
@@ -322,6 +324,15 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
 
         # Artifacts in in-tree layout; .ko from modules.order (debug-stripped copies).
         files = [a for a in ARTIFACTS if os.path.exists(f"{obj}/{a}") and (want_vmlinux or a != "vmlinux")]
+        if os.path.exists(f"{obj}/vmlinux"):
+            res["vmlinux_hash"] = sha256(f"{obj}/vmlinux")
+            if not want_vmlinux:
+                # Not downloaded now: keep the latest one per tree on the Volume for `fatk --get-vmlinux`.
+                keep = f"{VOL}/out/fatk/{slot}"
+                os.makedirs(keep, exist_ok=True)
+                pr.run(f"zstd -q -f -T0 -3 {obj}/vmlinux -o {keep}/vmlinux.zst.tmp && "
+                       f"mv {keep}/vmlinux.zst.tmp {keep}/vmlinux.zst && echo {res['vmlinux_hash']} > {keep}/vmlinux.sha256",
+                       quiet=True)
         stage = f"{root}/stage"
         subprocess.run(["rm", "-rf", stage])
         mo = f"{obj}/modules.order"

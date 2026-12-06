@@ -3,7 +3,8 @@
   fatk                          make -j<nproc> (default target: vmlinux, bzImage, modules)
   fatk make -j80 W=1 vmlinux    exactly your make args, nothing added (no -j either)
   fatk -v make ...              stream the full make output instead of a line every 10 s
-  fatk --no-vmlinux             skip vmlinux (hundreds of MB; zstd on the wire)
+  fatk --vmlinux                also download vmlinux this time (hundreds of MB; default: not, see below)
+  fatk --get-vmlinux            fetch the last build's vmlinux now (for gdb, crash, bpftool, selftests)
   fatk -n                       show what would be sent; starts nothing
   fatk -p ...                   print a cost profile after the build: time, CPU use and cost per
                                 phase, and what other core requests would have cost
@@ -15,6 +16,7 @@
   fatk --versions               gcc/clang/binutils/glibc/libstdc++/pahole/... on the build machine
   fatk --targets                backends the build machine's clang can compile for
   fatk --update-clang           fast-forward the LLVM checkout from upstream, rebuild + install clang
+  fatk --release                stop the idle warm build container now (don't use during a build)
   fatk --shell                  shell on a build-machine container (Volume at /vol); 1-core floor,
                                 bursts, stops when you exit. Only /vol survives.
   fatk --version
@@ -24,11 +26,15 @@ What is sent: HEAD plus uncommitted and untracked (non-ignored) changes, as one 
 git bundle against a base the build machine already has. The first build of a tree fetches that base
 on Modal from the branch's upstream remote over https. Built with gcc (or clang with LLVM=1), with
 ccache on the Volume. Back into the tree: bzImage, vmlinux, System.map, Module.symvers, modules.*,
-kernel.release and .ko files; only the files that changed since the last fatk are downloaded. Your
-.config is never overwritten; if olddefconfig changed it remotely, the result lands in .config.fatk.
+kernel.release and .ko files; only the files that changed since the last fatk are downloaded. vmlinux
+is not downloaded unless --vmlinux (or [build] download_vmlinux = true): vng boots bzImage and doesn't
+need it. It stays on the Volume for --get-vmlinux; a stale local vmlinux that fatk put there is removed
+so gdb/bpftool never read one that doesn't match the kernel you boot. Your .config is never
+overwritten; if olddefconfig changed it remotely, the result lands in .config.fatk.
 
-Container: a (request, limit) of cores/memory from the config (default 16..64 cores, 16..128 GiB).
-Modal bills max(request, actual use), so serial phases and the warm window cost only the request.
+Container: a (request, limit) of cores/memory from the config (default 4..64 cores, 4..128 GiB) that
+stays warm 30 min after a build, so recompiles after reading a patch are still incremental. Modal
+bills max(request, actual use): idle and serial phases cost only the small request (~$0.22/h).
 
 Config: ~/.config/fatk/config.toml (written by fatk --init; FATK_CONFIG overrides the path).
 Env overrides: FATK_PROFILE, FATK_CPU, FATK_CPU_MAX, FATK_MEM, FATK_MEM_MAX.
@@ -60,7 +66,8 @@ LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
 
 DEFAULTS = {
     "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
-    "build": {"cpu": 16, "cpu_max": 64, "mem_mib": 16384, "mem_max_mib": 131072, "warm_seconds": 300},
+    "build": {"cpu": 4, "cpu_max": 64, "mem_mib": 4096, "mem_max_mib": 131072, "warm_seconds": 1800,
+              "download_vmlinux": False},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": ""},
@@ -762,6 +769,65 @@ class Eta:
         return f"{line}  [{'~%.1f min left' % (rem / 60) if rem > 0 else 'over the usual time'}]"
 
 
+def tree_and_slot():
+    tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd())
+    return tree, re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
+
+
+def get_vmlinux_cmd():
+    import modal
+    tree, slot = tree_and_slot()
+    vol = modal.Volume.from_name(CFG["modal"]["volume"])
+    try:
+        want = open(os.path.join(CACHE, "manifest", slot + ".vmlinux")).read().strip()
+    except FileNotFoundError:
+        want = None
+    try:
+        remote_h = b"".join(vol.read_file(f"out/fatk/{slot}/vmlinux.sha256")).decode().strip()
+    except Exception:
+        die("no stored vmlinux for this tree: build once (or fatk --vmlinux)")
+    if want and remote_h != want:
+        die("the stored vmlinux is from a different build than your last fatk; rebuild with fatk --vmlinux")
+    t, tmp = time.time(), os.path.join(tree, ".vmlinux.fatk.tmp")
+    p = subprocess.Popen(["zstd", "-dqf", "-o", tmp], stdin=subprocess.PIPE)
+    n = 0
+    for chunk in vol.read_file(f"out/fatk/{slot}/vmlinux.zst"):
+        p.stdin.write(chunk)
+        n += len(chunk)
+    p.stdin.close()
+    if p.wait():
+        die("decompressing vmlinux failed", 1)
+    h = hashlib.sha256()
+    with open(tmp, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    if h.hexdigest() != remote_h:
+        os.unlink(tmp)
+        die("vmlinux checksum mismatch; try again", 1)
+    os.replace(tmp, os.path.join(tree, "vmlinux"))
+    m = json.load(open(manifest_path(slot))) if os.path.exists(manifest_path(slot)) else {}
+    st = os.stat(os.path.join(tree, "vmlinux"))
+    m["vmlinux"] = [remote_h, st.st_size, int(st.st_mtime)]
+    json.dump(m, open(manifest_path(slot), "w"))
+    dt = time.time() - t
+    print(f"[fatk] vmlinux ({st.st_size / 2**20:.0f} MiB, {n / 2**20:.0f} MiB transferred) in {dt:.0f}s; "
+          f"matches your last build")
+
+
+def release_cmd():
+    r = modal_cli("container", "list", "--json", capture_output=True, text=True)
+    try:
+        cs = [c for c in json.loads(r.stdout) if c.get("app_name") == app_name()]
+    except ValueError:
+        die(f"could not list containers: {r.stderr.strip()}")
+    if not cs:
+        print("[fatk] no fatk containers running")
+        return
+    for c in cs:
+        modal_cli("container", "stop", c["container_id"], capture_output=True)
+        print(f"[fatk] stopped {c['container_id']} (started {c.get('start_time', '?')})")
+
+
 def profile_cmd(argv):
     d = os.path.join(CACHE, "profiles")
     files = sorted(os.listdir(d)) if os.path.isdir(d) else []
@@ -773,7 +839,8 @@ def profile_cmd(argv):
 
 
 def parse_args(argv):
-    o = {"verbose": False, "vmlinux": True, "dry": False, "upstream": None, "make": [], "profile": False}
+    o = {"verbose": False, "vmlinux": bool(CFG["build"].get("download_vmlinux", False)), "dry": False,
+         "upstream": None, "make": [], "profile": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -788,6 +855,8 @@ def parse_args(argv):
             o["profile"] = True
         elif a == "--no-vmlinux":
             o["vmlinux"] = False
+        elif a == "--vmlinux":
+            o["vmlinux"] = True
         elif a == "--upstream":
             o["upstream"] = argv[i + 1]
             i += 1
@@ -871,6 +940,17 @@ def build_cmd(argv):
     prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
                                                 "download_mib": download.bytes / 2**20}, slot, o["make"])
     save_manifest(tree, slot, old, res.get("hashes", {}))
+    vh = res.get("vmlinux_hash")
+    if vh:
+        open(os.path.join(CACHE, "manifest", slot + ".vmlinux"), "w").write(vh)
+        lv = os.path.join(tree, "vmlinux")
+        if not o["vmlinux"] and os.path.exists(lv):
+            if "vmlinux" in old:   # fatk put it there and it is unmodified: it no longer matches bzImage
+                os.unlink(lv)
+                print("[fatk] removed the old vmlinux (stale vs. this build); fatk --get-vmlinux fetches the new one")
+            else:
+                print("[fatk] warning: the tree's vmlinux is not from this build (gdb/bpftool would use the wrong "
+                      "one); fatk --get-vmlinux replaces it")
     if ".config.fatk" in res.get("sent", []):
         print("[fatk] note: olddefconfig changed your config remotely; see .config.fatk (your .config untouched)")
     print(cost_line(res, cpu[0], mem[0], download.bytes, warm_s=warm_s))
@@ -905,6 +985,10 @@ def main():
         return shell_cmd()
     if argv[:1] == ["--profile"]:
         return profile_cmd(argv[1:])
+    if argv == ["--get-vmlinux"]:
+        return get_vmlinux_cmd()
+    if argv == ["--release"]:
+        return release_cmd()
     return build_cmd(argv)
 
 

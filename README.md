@@ -7,7 +7,7 @@ ready for `vng -r .`.
 ```
 $ fatk
 [fatk] bpf-next @ 653033585181 + local changes, bundle 1 KiB vs 653033585181
-[fatk] make -j<nproc> on 16..64 cores, 16..128 GiB ($0.88/h floor, more while bursting)
+[fatk] make -j<nproc> on 4..64 cores, 4..128 GiB ($0.22/h floor, more while bursting)
 [fatk] warm container, 50 threads
 [fatk] source ready in 2s (same config)
 [  10s]    12 built | CC      kernel/bpf/verifier.o
@@ -67,7 +67,10 @@ Nothing about the kernel is set up on Modal ahead of time. Each tree needs:
 | `fatk` | `make -j<nproc>` (default target) |
 | `fatk make <args>` | exactly your make args, e.g. `fatk make -j64 W=1 kernel/bpf/` (`-C`/`O=` are fatk's) |
 | `fatk -v ...` | stream full make output |
-| `fatk --no-vmlinux` | don't download vmlinux |
+| `fatk --vmlinux` | also download vmlinux this time (default: not) |
+| `fatk --get-vmlinux` | fetch the last build's vmlinux (gdb, crash, bpftool, selftests) |
+| `fatk -p` / `fatk --profile` | cost profile per phase + what-if core requests / show the last one |
+| `fatk --release` | stop the idle warm container now |
 | `fatk -n` | dry run: show what would be sent |
 | `fatk --init [--yes]` | (re)configure and (re)create everything; idempotent |
 | `fatk --check` | check the current kernel tree's setup |
@@ -79,11 +82,13 @@ Nothing about the kernel is set up on Modal ahead of time. Each tree needs:
 
 ## Cost model
 
-Containers request a floor and may burst to a limit; the default is 16..64 cores and 16..128 GiB. Modal
-bills `max(request, actual use)`, so serial phases (linking, BTF) and the warm window cost only the
-floor, about $0.88/h with the defaults. A container stays warm for 5 minutes after a build (about $0.07
-idle) so that the next build is incremental. Egress is billed at $0.04/GiB, which matters mostly for
-vmlinux. Use `--no-vmlinux` when you only need to boot.
+Containers request a small floor and may burst to a limit; the default is 4..64 cores and 4..128 GiB.
+Modal bills `max(request, actual use)`, so serial phases (linking, BTF) and idle time cost only the
+floor, about $0.22/h. The burst above the floor is best-effort: on a busy host the parallel compile can
+be slower. A container stays warm for 30 minutes after a build (at most ~$0.11 idle) so that a recompile
+after reading a patch is still incremental. `fatk --release` stops it early. Egress is $0.04/GiB (Modal
+includes some free allowance). vmlinux is not downloaded by default: it is most of the bytes, and
+`vng -r .` boots bzImage. `fatk --get-vmlinux` fetches it when you need symbols.
 
 Tips:
 - `W=1` on a config with `CONFIG_WERROR=y` turns upstream warnings into errors. Limit `W=1` to the
@@ -101,11 +106,12 @@ app = "fatk"
 volume = "fatk"         # holds ccache, kernel objects, LLVM checkout + install
 
 [build]
-cpu = 16                # cores requested (billed floor)
+cpu = 4                 # cores requested (billed floor)
 cpu_max = 64            # burst limit
-mem_mib = 16384
+mem_mib = 4096
 mem_max_mib = 131072
-warm_seconds = 300
+warm_seconds = 1800
+download_vmlinux = false
 
 [llvm]
 enabled = true
@@ -130,6 +136,7 @@ Environment overrides: `FATK_CONFIG`, `FATK_PROFILE`, `FATK_CPU`, `FATK_CPU_MAX`
 - The build image is Arch Linux (current gcc, binutils, pahole). Its toolchain differs from your local
   one, so local and remote objects aren't interchangeable.
 - After the warm window the container's disk is gone. The next build is a full rebuild with ccache hits.
+- Downloads are limited by your connection; bzImage alone is tens of MB on large configs.
 - Your source code goes to your own Modal account; nothing is shared beyond that.
 
 ## License
