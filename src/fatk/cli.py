@@ -939,7 +939,7 @@ def build_cmd(argv):
     cpu, mem = sizing()
     warm_s = int(CFG["build"]["warm_seconds"])
     if o["fast"]:  # dedicated cores for a full rebuild; own container pool that stops 1 min after
-        cpu, mem, warm_s = (64.0, 80.0), (32768, 131072), 60
+        cpu, mem, warm_s = (64.0, 80.0), (8192, 131072), 60  # profiles peak ~4 GiB; pay for RAM only if used
     print(f"[fatk] {os.path.basename(tree)} @ {head[:12]}{' + local changes' if dirty else ''}, "
           f"bundle {len(bundle) / 1024:.0f} KiB vs {base[:12]}"
           f"{f' (fetched on Modal from {fetch_url} {fetch_ref})' if fetch_url else ''}")
