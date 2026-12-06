@@ -493,11 +493,15 @@ def save_manifest(tree, slot, old, hashes):
     json.dump(m, open(manifest_path(slot), "w"))
 
 
-def run_build(fn, q, kw, verbose, eta=None):
+def run_build(fn, q, kw, verbose, eta=None, start_timeout=None, cpu=None):
+    """Spawn the remote call and stream its progress. With start_timeout, give up (cancel, return
+    {"not_started": True}) if no container has started by then, e.g. when Modal lacks capacity."""
     import modal
     run_build.t_first = None
+    t_spawn = time.time()
     call = fn.spawn(**kw)
     done = False
+    next_note = 20
 
     def cancel(*_):
         print("\nfatk: cancelling remote build...", file=sys.stderr)
@@ -513,6 +517,16 @@ def run_build(fn, q, kw, verbose, eta=None):
                 items = []
             if items and not getattr(run_build, "t_first", None):
                 run_build.t_first = time.time()
+            if not run_build.t_first:
+                waited = time.time() - t_spawn
+                if start_timeout and waited > start_timeout:
+                    call.cancel()
+                    return {"not_started": True}
+                if waited > next_note:
+                    print(f"[fatk] waiting {waited:.0f}s for Modal to start a container"
+                          + (f" ({cpu:g} cores requested)" if cpu else "")
+                          + "; not billed while waiting, Ctrl-C cancels", flush=True)
+                    next_note += 60
             for it in items:
                 if it is None:
                     done = True
@@ -1236,7 +1250,16 @@ def build_cmd(argv):
               linker=str(CFG["build"].get("linker", "lld")))
     t0 = time.time()
     billed = Billed()
-    res = run_build(f, q, kw, o["verbose"], eta)
+    res = run_build(f, q, kw, o["verbose"], eta, start_timeout=120 if o["fast"] else None, cpu=cpu[0])
+    if res.get("not_started"):
+        # --fast reserves 64 cores; when Modal can't place that quickly, fall back to the normal request
+        cpu, mem = sizing()
+        warm_s = int(CFG["build"]["warm_seconds"])
+        print(f"[fatk] no capacity for 64 dedicated cores after 2 min; building with the normal request "
+              f"({cpu[0]:g}..{cpu[1]:g} cores) instead", flush=True)
+        f = fn("build").with_options(cpu=cpu, memory=mem)
+        kw.update(jid=f"j{time.time_ns()}", snapshot_sync=False)
+        res = run_build(f, q, kw, o["verbose"], eta, cpu=cpu[0])
     if res.get("missing_base") and not fetch_url:
         print("[fatk] build machine lost that base (new Volume/account?); retrying from upstream")
         save_known([])
