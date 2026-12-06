@@ -33,6 +33,7 @@
                                 and installed with the extra: uv tool install 'fatk[mcp]'
   fatk --version
   --debug (or FATK_DEBUG=1)     with any command: print every modal command fatk runs and its output
+  Colours on a terminal; NO_COLOR or FATK_COLOR=never turns them off, FATK_COLOR=always forces them.
 Then in the tree: vng -r .
 
 What is sent: HEAD plus uncommitted and untracked (non-ignored) changes, as one synthetic commit in a
@@ -1320,6 +1321,9 @@ def build_cmd(argv):
 def main():
     global DEBUG
     argv = sys.argv[1:]
+    if argv != ["--mcp"]:  # the MCP server's stdout is the protocol: never decorate it
+        from . import color
+        color.install()
     if "--debug" in argv:
         DEBUG = True
         argv = [a for a in argv if a != "--debug"]
