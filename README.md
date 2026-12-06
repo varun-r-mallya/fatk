@@ -211,6 +211,7 @@ projects = "clang"
 
 [image]
 extra_packages = ""       # extra Arch Linux packages, e.g. "riscv64-linux-gnu-gcc"
+overlay = ""              # local files/globs copied to the same paths on the build container
 ```
 
 Environment overrides: `FATK_CONFIG`, `FATK_PROFILE`, `FATK_CPU`, `FATK_CPU_MAX`, `FATK_MEM`,
@@ -220,7 +221,12 @@ Environment overrides: `FATK_CONFIG`, `FATK_PROFILE`, `FATK_CPU`, `FATK_CPU_MAX`
 
 Pass `ARCH=` and `CROSS_COMPILE=` as you would locally. The build image has no cross gcc by default: add
 it to `[image] extra_packages` (for example `riscv64-linux-gnu-gcc`), or build with `LLVM=1`. If the
-compiler is missing, `fatk` stops before building and says which package to add. Boot images are
+compiler is missing, `fatk` stops before building and says which package to add.
+
+For files that no package provides, such as cross libraries you installed by hand into a sysroot, list
+them in `[image] overlay` (space-separated paths or globs). `fatk` uploads them to the Volume when they
+change, and unpacks them at the same absolute paths in the build container before each build, so
+`--sysroot=` flags in your scripts keep working. Boot images are
 collected for x86 (`bzImage`), riscv and arm64 (`Image`, `Image.gz`).
 
 ## Limitations

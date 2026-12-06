@@ -75,7 +75,7 @@ DEFAULTS = {
               "download_vmlinux": True},
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
-    "image": {"extra_packages": ""},
+    "image": {"extra_packages": "", "overlay": ""},
     "mcp": {"enabled": False, "allow_fast": False},
 }
 
@@ -148,6 +148,38 @@ def sizing():
     cpu = (float(os.environ.get("FATK_CPU", b["cpu"])), float(os.environ.get("FATK_CPU_MAX", b["cpu_max"])))
     mem = (int(os.environ.get("FATK_MEM", b["mem_mib"])), int(os.environ.get("FATK_MEM_MAX", b["mem_max_mib"])))
     return cpu, mem
+
+
+def sync_overlay():
+    """[image] overlay: space-separated local paths/globs (e.g. hand-installed cross-sysroot libraries).
+    Uploaded to the Volume once per content change; the build unpacks them at the same absolute paths.
+    Returns the Volume path of the tarball, or ""."""
+    import glob
+    import io
+    import tarfile
+    import modal
+    pats = CFG["image"].get("overlay", "").split()
+    if not pats:
+        return ""
+    files = sorted({f for p in pats for f in glob.glob(os.path.expanduser(p), recursive=True)})
+    if not files:
+        die(f"[image] overlay matches no files: {' '.join(pats)}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for f in files:
+            tf.add(f, arcname=os.path.abspath(f).lstrip("/"), recursive=True)  # symlinks stay symlinks
+    data = buf.getvalue()
+    h = hashlib.sha256(data).hexdigest()[:16]
+    remote = f"overlay/{h}.tar.zst"
+    stamp = os.path.join(CACHE, "overlay")
+    if not (os.path.exists(stamp) and open(stamp).read().strip() == h):
+        z = subprocess.run(["zstd", "-q", "-T0", "-9", "-c"], input=data, capture_output=True, check=True).stdout
+        vol = modal.Volume.from_name(CFG["modal"]["volume"])
+        with vol.batch_upload(force=True) as b:
+            b.put_file(io.BytesIO(z), "/" + remote)
+        open(stamp, "w").write(h)
+        print(f"[fatk] uploaded overlay: {len(files)} paths, {len(z) / 2**20:.1f} MiB")
+    return remote
 
 
 def deploy_env():
@@ -999,6 +1031,7 @@ def build_cmd(argv):
 
     import modal
     deploy_if_needed()
+    overlay = sync_overlay()
     f = fn("build").with_options(cpu=cpu, memory=mem, **({"scaledown_window": warm_s} if o["fast"] else {}))
     q = progress_queue()
     vol = modal.Volume.from_name(CFG["modal"]["volume"])
@@ -1007,7 +1040,7 @@ def build_cmd(argv):
               config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
               vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
-              label=head[:12] + ("+" if dirty else ""), subdir=subdir)
+              label=head[:12] + ("+" if dirty else ""), subdir=subdir, overlay=overlay)
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)

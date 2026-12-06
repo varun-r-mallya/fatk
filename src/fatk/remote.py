@@ -239,7 +239,7 @@ def sha256(path):
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
-          vmlinux_base: str = "", label: str = "", subdir: str = ""):
+          vmlinux_base: str = "", label: str = "", subdir: str = "", overlay: str = ""):
     # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
     # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
     ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
@@ -259,6 +259,13 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             vol.reload()  # see bases/ccache committed by other containers since this one started
         except Exception as e:
             pr.say(f"[fatk] volume reload skipped: {e}")
+        if overlay and not os.path.exists(f"/tmp/overlay-{os.path.basename(overlay)}"):
+            # Local files the client asked for (e.g. extra cross-sysroot libraries), unpacked at the same
+            # absolute paths in this container before building.
+            if pr.run(f"zstd -dc {VOL}/{overlay} | tar -C / -xf -", quiet=True):
+                raise RuntimeError(f"unpacking the overlay {overlay} failed")
+            open(f"/tmp/overlay-{os.path.basename(overlay)}", "w").close()
+            pr.say("[fatk] overlay unpacked")
         sm.phase = "fetch-base"
         ensure_base(pr, base, fetch_url, fetch_ref)
         sm.phase = "checkout"

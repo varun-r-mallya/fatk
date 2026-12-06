@@ -61,6 +61,7 @@ fatk --release       # end of session: idle time is the biggest cost
 | `.config.fatk` appears / "olddefconfig changed your config" | local `.config` not olddefconfig-clean | `cp .config.fatk .config` (or `make olddefconfig`) once |
 | W=1 build fails in files the user didn't touch | `CONFIG_WERROR=y` turns W=1 warnings into errors | `fatk make W=1 kernel/bpf/` on touched dirs, or add `KCFLAGS=-Wno-error` |
 | `<cross>gcc is not installed on the build image` | no cross gcc in the image | `[image] extra_packages = "riscv64-linux-gnu-gcc riscv64-linux-gnu-glibc"` (redeploys automatically), or `LLVM=1` |
+| cross selftests fail to link (`-lelf`, `-lz`, `-lcap` not found) | libraries hand-installed in the local sysroot aren't on the image | list them in `[image] overlay` (paths/globs); unpacked at the same paths remotely |
 | riscv/arm64 tree built as x86, config rewritten | `ARCH=` not passed | always pass `ARCH=` and `CROSS_COMPILE=` (or `LLVM=1`) in `fatk make ...` |
 | selftests: "Cannot find a vmlinux" / testmod build fails | kernel built in a different container | build kernel and `-C tools/testing/selftests/bpf` in the same mode: both `--fast` or neither, within the warm window |
 | "Refusing to create empty bundle" | fatk < 0.2.0 on a clean tree | `uv tool upgrade fatk` |
