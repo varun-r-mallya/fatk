@@ -1,0 +1,774 @@
+"""fatk: compile the Linux kernel tree you're in on Modal; the artifacts come back into the tree.
+
+  fatk                          make -j<nproc> (default target: vmlinux, bzImage, modules)
+  fatk make -j80 W=1 vmlinux    exactly your make args, nothing added (no -j either)
+  fatk -v make ...              stream the full make output instead of a line every 10 s
+  fatk --no-vmlinux             skip vmlinux (hundreds of MB; zstd on the wire)
+  fatk -n                       show what would be sent; starts nothing
+  fatk --init [--yes]           interactive setup: Modal account, Volume, optional LLVM fork; then
+                                creates everything remotely. Idempotent: rerun it when things break.
+  fatk --check                  check that this kernel tree is set up so fatk can build it
+  fatk --cost                   what Modal actually billed: per app today/this hour, workspace month
+  fatk --versions               gcc/clang/binutils/glibc/libstdc++/pahole/... on the build machine
+  fatk --targets                backends the build machine's clang can compile for
+  fatk --update-clang           fast-forward the LLVM checkout from upstream, rebuild + install clang
+  fatk --shell                  shell on a build-machine container (Volume at /vol); 1-core floor,
+                                bursts, stops when you exit. Only /vol survives.
+  fatk --version
+Then in the tree: vng -r .
+
+What is sent: HEAD plus uncommitted and untracked (non-ignored) changes, as one synthetic commit in a
+git bundle against a base the build machine already has. The first build of a tree fetches that base
+on Modal from the branch's upstream remote over https. Built with gcc (or clang with LLVM=1), with
+ccache on the Volume. Back into the tree: bzImage, vmlinux, System.map, Module.symvers, modules.*,
+kernel.release and .ko files; only the files that changed since the last fatk are downloaded. Your
+.config is never overwritten; if olddefconfig changed it remotely, the result lands in .config.fatk.
+
+Container: a (request, limit) of cores/memory from the config (default 16..64 cores, 16..128 GiB).
+Modal bills max(request, actual use), so serial phases and the warm window cost only the request.
+
+Config: ~/.config/fatk/config.toml (written by fatk --init; FATK_CONFIG overrides the path).
+Env overrides: FATK_PROFILE, FATK_CPU, FATK_CPU_MAX, FATK_MEM, FATK_MEM_MAX.
+"""
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
+
+from . import __version__
+
+REMOTE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote.py")
+CONFIG_PATH = os.path.expanduser(os.environ.get("FATK_CONFIG", "~/.config/fatk/config.toml"))
+PROGRESS_Q = "fatk-progress"
+CPU_RATE, MEM_RATE, EGRESS_RATE = 0.0473, 0.008, 0.04  # $/core-h, $/GiB-h, $/GiB (modal billing rates)
+LLVM_UPSTREAM = "https://github.com/llvm/llvm-project.git"
+
+DEFAULTS = {
+    "modal": {"profile": "", "app": "fatk", "volume": "fatk"},
+    "build": {"cpu": 16, "cpu_max": 64, "mem_mib": 16384, "mem_max_mib": 131072, "warm_seconds": 300},
+    "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
+             "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
+    "image": {"extra_packages": ""},
+}
+
+CFG = None      # merged config
+CACHE = KNOWN = STAMP = None
+
+
+def die(msg, rc=2):
+    print(f"fatk: {msg}", file=sys.stderr)
+    sys.exit(rc)
+
+
+# ---------------------------------------------------------------- config
+
+def load_config(required=True):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if os.path.exists(CONFIG_PATH):
+        if tomllib is None:
+            die("reading the config needs Python >= 3.11")
+        with open(CONFIG_PATH, "rb") as f:
+            for sect, vals in tomllib.load(f).items():
+                cfg.setdefault(sect, {}).update(vals)
+    elif required:
+        die(f"no config at {CONFIG_PATH}: run `fatk --init` first")
+    return cfg
+
+
+def save_config(cfg):
+    def val(v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return str(v)
+        return json.dumps(str(v))  # JSON string escaping is valid TOML basic-string escaping
+    lines = ["# fatk config: written by `fatk --init`, safe to edit by hand.", ""]
+    for sect, vals in cfg.items():
+        lines.append(f"[{sect}]")
+        lines += [f"{k} = {val(v)}" for k, v in vals.items()]
+        lines.append("")
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w") as f:
+        f.write("\n".join(lines))
+
+
+def setup(required=True):
+    """Load config, pin the Modal profile, set up the per-account cache dir."""
+    global CFG, CACHE, KNOWN, STAMP
+    CFG = load_config(required)
+    prof = os.environ.get("FATK_PROFILE", CFG["modal"]["profile"])
+    if prof:
+        os.environ["MODAL_PROFILE"] = prof
+        CFG["modal"]["profile"] = prof
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{prof or 'default'}-{CFG['modal']['volume']}")
+    CACHE = os.path.join(os.path.expanduser("~/.cache/fatk"), key)
+    KNOWN, STAMP = os.path.join(CACHE, "known"), os.path.join(CACHE, "deployed")
+    os.makedirs(CACHE, exist_ok=True)
+
+
+def modal_cli(*args, **kw):
+    """The modal CLI from the same environment as fatk (works under `uv tool install fatk`)."""
+    return subprocess.run([sys.executable, "-m", "modal", *args], **kw)
+
+
+def app_name():
+    return CFG["modal"]["app"]
+
+
+def sizing():
+    b = CFG["build"]
+    cpu = (float(os.environ.get("FATK_CPU", b["cpu"])), float(os.environ.get("FATK_CPU_MAX", b["cpu_max"])))
+    mem = (int(os.environ.get("FATK_MEM", b["mem_mib"])), int(os.environ.get("FATK_MEM_MAX", b["mem_max_mib"])))
+    return cpu, mem
+
+
+def deploy_env():
+    return {"FATK_APP": app_name(), "FATK_VOLUME": CFG["modal"]["volume"],
+            "FATK_WARM_SECONDS": str(int(CFG["build"]["warm_seconds"])),
+            "FATK_EXTRA_PKGS": CFG["image"]["extra_packages"]}
+
+
+def deploy_if_needed(force=False):
+    import modal
+    env = deploy_env()
+    h = hashlib.sha256(open(REMOTE_FILE, "rb").read() + json.dumps(env, sort_keys=True).encode()).hexdigest()
+    try:
+        stamp = open(STAMP).read().strip()
+    except FileNotFoundError:
+        stamp = ""
+    if stamp == h and not force:
+        try:
+            modal.Function.from_name(app_name(), "build").hydrate()
+            return
+        except modal.exception.NotFoundError:
+            pass
+    print(f"fatk: deploying the Modal app '{app_name()}' (first run, or after an update/config change)...",
+          file=sys.stderr)
+    r = modal_cli("deploy", REMOTE_FILE, env={**os.environ, **env}, capture_output=True, text=True)
+    if r.returncode:
+        die(f"modal deploy failed:\n{r.stdout}{r.stderr}")
+    open(STAMP, "w").write(h)
+
+
+def fn(name):
+    import modal
+    return modal.Function.from_name(app_name(), name)
+
+
+def progress_queue():
+    import modal
+    return modal.Queue.from_name(PROGRESS_Q, create_if_missing=True)
+
+
+# ---------------------------------------------------------------- cost
+
+def billed_app(since):
+    """Modal-billed cost of the fatk app from the hour containing `since` until now (hourly buckets;
+    the current hour is included as it accrues). None if the billing API is unavailable."""
+    import datetime as dt
+    import modal
+    try:
+        start = dt.datetime.fromtimestamp(since, dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
+        end = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
+        items = modal.Workspace.from_context().billing.report(start=start, end=end, resolution="h")
+        return float(sum(i.cost for i in items if i.description == app_name()))
+    except Exception:
+        return None
+
+
+class Billed:
+    """Actual cost of one run = change in the app's billed total across the run."""
+
+    def __init__(self, tag="fatk"):
+        self.tag, self.t0 = tag, time.time()
+        self.c0 = billed_app(self.t0)
+
+    def line(self, settle=20):
+        if self.c0 is None:
+            return f"[{self.tag}] actual cost: billing API unavailable"
+        time.sleep(settle)  # let the last seconds of usage reach billing
+        c1 = billed_app(self.t0)
+        if c1 is None:
+            return f"[{self.tag}] actual cost: billing API unavailable"
+        return (f"[{self.tag}] actual cost (Modal billing) ≈ ${c1 - self.c0:.3f} so far; a warm container "
+                f"still accrues, and other use of the app meanwhile is counted too. fatk --cost for totals")
+
+
+def cost_line(res, cpu_req, mem_req_mib, egress_bytes=0, warm_s=0, tag="fatk"):
+    """Estimate: billed CPU = max(request, use). Process time is in threads; Modal's core = 2 threads.
+    Memory is counted at the request (use above it is not measured), so this is a lower bound."""
+    wall, cpu_s = res.get("wall_s", 0), res.get("cpu_s", 0)
+    core_h = max(cpu_req * wall, cpu_s / 2) / 3600
+    c = core_h * CPU_RATE + mem_req_mib / 1024 * wall / 3600 * MEM_RATE + egress_bytes / 2**30 * EGRESS_RATE
+    tail = (cpu_req * CPU_RATE + mem_req_mib / 1024 * MEM_RATE) * warm_s / 3600
+    s = (f"[{tag}] cost estimate ≈ ${c:.3f} ({wall:.0f}s, avg {cpu_s / max(wall, 1):.0f} threads busy"
+         + (f", {egress_bytes / 2**20:.0f} MiB egress" if egress_bytes else "") + ")")
+    if tail:
+        s += f" + ${tail:.3f} if the warm container idles out its {warm_s // 60} min"
+    return s
+
+
+def cost_cmd():
+    import datetime as dt
+    import modal
+    now = dt.datetime.now(dt.timezone.utc)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    ws = modal.Workspace.from_context()
+    items = ws.billing.report(start=hour.replace(hour=0), end=hour + dt.timedelta(hours=1), resolution="h")
+    by_app = {}
+    for i in items:
+        d = by_app.setdefault(i.description, [0.0, 0.0])
+        d[0] += float(i.cost)
+        if i.interval_start >= hour:
+            d[1] += float(i.cost)
+    print(f"Modal profile {CFG['modal']['profile'] or '(active)'}: cost today (UTC) / this hour")
+    for app, (t, h) in sorted(by_app.items(), key=lambda x: -x[1][0]):
+        print(f"  {app:16s} ${t:8.3f}   ${h:7.3f}")
+    try:
+        sm = ws.billing.summary()
+        print(f"this month: metered ${float(sm.metered_cost):.2f}, billed ${float(sm.billed_cost):.2f} "
+              "(billed = after credits)")
+    except Exception as e:
+        print(f"monthly summary unavailable: {e}")
+
+
+# ---------------------------------------------------------------- git / transfer helpers
+
+def git(*a, cwd, env=None, check=True):
+    r = subprocess.run(["git", *a], cwd=cwd, env=env, capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"git {' '.join(a)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def https_url(url):
+    m = re.match(r"git@([^:]+):(.+)$", url) or re.match(r"ssh://git@([^/]+)/(.+)$", url)
+    return f"https://{m.group(1)}/{m.group(2)}" if m else url
+
+
+def load_known():
+    try:
+        return [l for l in open(KNOWN).read().split() if l]
+    except FileNotFoundError:
+        return []
+
+
+def save_known(shas):
+    os.makedirs(CACHE, exist_ok=True)
+    seen, out = set(), []
+    for s in shas:
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    open(KNOWN, "w").write("\n".join(out[-64:]) + "\n")
+
+
+def nearest_known(tree, known):
+    """Known commit that is an ancestor of HEAD with the fewest commits in between."""
+    best = None
+    for s in known:
+        if subprocess.run(["git", "merge-base", "--is-ancestor", s, "HEAD"], cwd=tree,
+                          capture_output=True).returncode == 0:
+            n = int(git("rev-list", "--count", f"{s}..HEAD", cwd=tree))
+            if best is None or n < best[1]:
+                best = (s, n)
+    return best[0] if best else None
+
+
+def upstream_base(tree, override, soft=False):
+    """(base, https url, branch) from @{upstream}, else the first remote with a default branch."""
+    cands = [override] if override else []
+    up = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", cwd=tree, check=False)
+    if up and not override:
+        cands.append(up)
+    if not override:
+        for r in git("remote", cwd=tree).split():
+            h = git("symbolic-ref", "--short", f"refs/remotes/{r}/HEAD", cwd=tree, check=False)
+            cands += [h] if h else [f"{r}/{b}" for b in ("master", "main")]
+    for c in cands:
+        remote, _, branch = c.partition("/")
+        if not branch or not git("rev-parse", "-q", "--verify", f"{c}^{{commit}}", cwd=tree, check=False):
+            continue
+        base = git("merge-base", "HEAD", c, cwd=tree, check=False)
+        url = git("remote", "get-url", remote, cwd=tree, check=False)
+        if base and url:
+            return base, https_url(url), branch
+    if soft:
+        return None
+    die("no upstream to fetch a base from: set one (git branch -u origin/<branch>) or pass --upstream R/B;"
+        " see fatk --check")
+
+
+def ship_commit(tree):
+    """Synthetic commit = HEAD + every uncommitted and untracked (non-ignored) change. Deterministic,
+    so an unchanged tree produces the same commit."""
+    idx = git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=tree)
+    with tempfile.NamedTemporaryFile(prefix="fatk-index-", dir=CACHE, delete=False) as t:
+        tmp = t.name
+    try:
+        if os.path.exists(idx):
+            with open(idx, "rb") as s, open(tmp, "wb") as d:
+                d.write(s.read())  # keeps the stat cache: `add -A` only hashes changed files
+        env = dict(os.environ, GIT_INDEX_FILE=tmp)
+        git("add", "-A", cwd=tree, env=env)
+        tr = git("write-tree", cwd=tree, env=env)
+    finally:
+        os.unlink(tmp)
+    if tr == git("rev-parse", "HEAD^{tree}", cwd=tree):
+        return git("rev-parse", "HEAD", cwd=tree), False
+    env = dict(os.environ, GIT_AUTHOR_NAME="fatk", GIT_AUTHOR_EMAIL="fatk@localhost",
+               GIT_COMMITTER_NAME="fatk", GIT_COMMITTER_EMAIL="fatk@localhost",
+               GIT_AUTHOR_DATE="@0 +0000", GIT_COMMITTER_DATE="@0 +0000")
+    return git("commit-tree", tr, "-p", "HEAD", "-m", "fatk: working tree", cwd=tree, env=env), True
+
+
+def make_bundle(tree, commit, base):
+    ref = "refs/fatk/ship"
+    git("update-ref", ref, commit, cwd=tree)
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".bundle", dir=CACHE) as t:
+            r = subprocess.run(["git", "bundle", "create", "-q", t.name, ref, f"^{base}"], cwd=tree,
+                               capture_output=True, text=True)
+            if r.returncode:
+                die(f"git bundle: {r.stderr.strip()}")
+            return open(t.name, "rb").read()
+    finally:
+        git("update-ref", "-d", ref, cwd=tree)
+
+
+def manifest_path(slot):
+    return os.path.join(CACHE, "manifest", slot + ".json")
+
+
+def local_hashes(tree, slot):
+    """Hashes of artifacts fatk last put in the tree, still valid if size+mtime are unchanged."""
+    try:
+        m = json.load(open(manifest_path(slot)))
+    except (FileNotFoundError, ValueError):
+        return {}
+    ok = {}
+    for rel, (h, size, mtime) in m.items():
+        try:
+            st = os.stat(os.path.join(tree, rel))
+        except FileNotFoundError:
+            continue
+        if st.st_size == size and int(st.st_mtime) == mtime:
+            ok[rel] = h
+    return ok
+
+
+def save_manifest(tree, slot, old, hashes):
+    m = {}
+    for rel, h in hashes.items():
+        p = os.path.join(tree, rel)
+        if os.path.exists(p):
+            st = os.stat(p)
+            m[rel] = [h, st.st_size, int(st.st_mtime)]
+    os.makedirs(os.path.dirname(manifest_path(slot)), exist_ok=True)
+    json.dump(m, open(manifest_path(slot), "w"))
+
+
+def run_build(fn, q, kw, verbose):
+    import modal
+    call = fn.spawn(**kw)
+    done = False
+
+    def cancel(*_):
+        print("\nfatk: cancelling remote build...", file=sys.stderr)
+        call.cancel()
+        sys.exit(130)
+
+    old = signal.signal(signal.SIGINT, cancel)
+    try:
+        while not done:
+            try:
+                items = q.get_many(500, block=True, timeout=5, partition=kw["jid"])
+            except queue.Empty:
+                items = []
+            for it in items:
+                if it is None:
+                    done = True
+                    break
+                print(it, flush=True)
+            if not items:
+                try:
+                    res = call.get(timeout=0)
+                    return res  # finished without a sentinel (should not happen)
+                except (TimeoutError, modal.exception.OutputExpiredError):
+                    pass
+                except Exception as e:  # container crash, cancel, ...
+                    die(f"remote build failed: {e}", 1)
+        return call.get(timeout=120)
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def download(vol, tree, res):
+    t = time.time()
+    p = subprocess.Popen(f"zstd -dcq | tar -C {tree!r} -xf -", shell=True, stdin=subprocess.PIPE)
+    n = 0
+    for chunk in vol.read_file(res["tarball"]):
+        p.stdin.write(chunk)
+        n += len(chunk)
+    p.stdin.close()
+    if p.wait():
+        die("unpacking artifacts failed", 1)
+    try:
+        vol.remove_file(res["tarball"])
+    except Exception:
+        pass
+    dt = time.time() - t
+    download.bytes = n
+    print(f"[fatk] downloaded {n / 2**20:.0f} MiB in {dt:.0f}s ({n / 2**20 / max(dt, 0.1):.0f} MiB/s)")
+
+
+
+
+# ---------------------------------------------------------------- tree checks
+
+KERNEL_TREE_HELP = """\
+How a kernel tree must be set up for fatk (nothing to set up on Modal itself):
+  1. A git checkout of a Linux tree, with a .config at the top (make defconfig, vng --kconfig, ...).
+  2. Its branch tracks a remote branch:   git branch -u <remote>/<branch>
+     If not, fatk falls back to <remote>/HEAD, then <remote>/master or main, for each remote.
+  3. That remote can be fetched over https WITHOUT credentials (a public GitHub/GitLab fork,
+     git.kernel.org, ...). git@ and ssh:// URLs are converted to https automatically.
+     fatk fetches the merge-base from there once, then ships only your local commits + changes.
+     A private remote works only if every base you build on was fetched before.
+  4. Uncommitted, staged and untracked (non-ignored) files are all included: no need to commit."""
+
+
+def is_kernel_tree(tree):
+    return os.path.exists(os.path.join(tree, "Kbuild")) and os.path.exists(os.path.join(tree, "Makefile"))
+
+
+def check_tree(tree, override=None):
+    ok = True
+
+    def say(good, msg):
+        nonlocal ok
+        ok &= good
+        print(f"  {'ok ' if good else 'BAD'} {msg}")
+
+    print(f"checking {tree}")
+    say(is_kernel_tree(tree), "looks like a Linux tree (Kbuild, Makefile)")
+    say(os.path.exists(os.path.join(tree, ".config")), ".config present")
+    up = upstream_base(tree, override, soft=True)
+    if not up:
+        say(False, "no upstream: set one with git branch -u <remote>/<branch>")
+        return ok
+    base, url, branch = up
+    say(True, f"base {base[:12]} = merge-base with {branch} at {url}")
+    r = subprocess.run(["git", "ls-remote", "--exit-code", url, f"refs/heads/{branch}"],
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"},
+                       capture_output=True, text=True, timeout=60)
+    say(r.returncode == 0, f"{url} {branch} is fetchable over https without credentials"
+        + ("" if r.returncode == 0 else f" ({(r.stderr.strip().splitlines() or ['not found'])[-1]})"))
+    n = git("rev-list", "--count", f"{base}..HEAD", cwd=tree, check=False) or "?"
+    print(f"  ..  {n} local commit(s) on top of the base go up as a bundle")
+    return ok
+
+
+# ---------------------------------------------------------------- init
+
+def ask(prompt, default, yes):
+    if yes:
+        return default
+    shown = "y/N" if default is False else "Y/n" if default is True else default
+    try:
+        a = input(f"  {prompt} [{shown}]: ").strip()
+    except EOFError:
+        a = ""
+    if isinstance(default, bool):
+        return default if not a else a.lower().startswith("y")
+    if isinstance(default, int) and not isinstance(default, bool):
+        return int(a) if a else default
+    return a or default
+
+
+def modal_profiles():
+    env = {k: v for k, v in os.environ.items() if k != "MODAL_PROFILE"}
+    r = modal_cli("profile", "list", "--json", env=env, capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return []
+
+
+def init_cmd(argv):
+    yes = "--yes" in argv or "-y" in argv
+    cfg = load_config(required=False)
+    print(f"fatk {__version__} setup. Config: {CONFIG_PATH}"
+          + (" (exists: its values are the defaults)" if os.path.exists(CONFIG_PATH) else ""))
+
+    print("\n[1/4] Modal account")
+    profiles = modal_profiles()
+    if not profiles:
+        print("  No Modal credentials found. Sign up at https://modal.com (free monthly credit), then log in.")
+        if yes or not ask("run `modal setup` now (opens a browser)?", True, False):
+            die("log in with: python -m modal setup   (or: modal token new --profile <name>), then rerun")
+        modal_cli("setup")
+        profiles = modal_profiles()
+        if not profiles:
+            die("still no Modal profile; run `modal setup` and rerun fatk --init")
+    for p in profiles:
+        print(f"    {'*' if p.get('active') else ' '} {p['name']:24s} workspace {p.get('workspace', '')}")
+    active = next((p["name"] for p in profiles if p.get("active")), profiles[0]["name"])
+    prof = ask("Modal profile to use", cfg["modal"]["profile"] or active, yes)
+    if prof not in [p["name"] for p in profiles]:
+        die(f"no profile {prof!r}; create it with: modal token new --profile {prof}")
+    cfg["modal"]["profile"] = prof
+    cfg["modal"]["volume"] = ask("Volume name (holds ccache, kernel objects, LLVM)", cfg["modal"]["volume"], yes)
+
+    print("\n[2/4] Kernel trees")
+    print("\n".join("  " + l for l in KERNEL_TREE_HELP.splitlines()[1:]))
+    try:
+        here = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    except FileNotFoundError:
+        die("git is required")
+    if here and is_kernel_tree(here):
+        print()
+        check_tree(here)
+
+    print("\n[3/4] LLVM / clang on the build machine (optional: kernel builds use gcc by default;")
+    print("      LLVM=1 then uses your clang instead of the image's Arch clang)")
+    lv = cfg["llvm"]
+    lv["enabled"] = ask("build your own LLVM/clang on Modal?", bool(lv["enabled"]), yes)
+    build_now = False
+    if lv["enabled"]:
+        lv["repo"] = ask("LLVM repo to clone (your fork, or upstream)", lv["repo"], yes)
+        lv["branch"] = ask("branch to build", lv["branch"], yes)
+        dflt_up = lv["upstream"] or ("" if lv["repo"].rstrip("/").removesuffix(".git") ==
+                                     LLVM_UPSTREAM.removesuffix(".git") else LLVM_UPSTREAM)
+        lv["upstream"] = ask("upstream to pull updates from (empty: pull from the repo itself)", dflt_up, yes)
+        lv["upstream_branch"] = ask("upstream branch", lv["upstream_branch"], yes)
+        lv["targets"] = ask("LLVM_TARGETS_TO_BUILD", lv["targets"], yes)
+        lv["projects"] = ask("LLVM_ENABLE_PROJECTS", lv["projects"], yes)
+        build_now = ask("build + install clang now? (cold: roughly 20-40 min, ~$0.5-2)", True, yes)
+
+    print("\n[4/4] Containers")
+    b = cfg["build"]
+    print(f"  build: request {b['cpu']} cores / {b['mem_mib'] // 1024} GiB, limit {b['cpu_max']} cores / "
+          f"{b['mem_max_mib'] // 1024} GiB, warm {b['warm_seconds']} s after a build")
+    if not ask("keep these?", True, yes):
+        b["cpu"] = ask("cores requested (billed minimum)", b["cpu"], yes)
+        b["cpu_max"] = ask("cores limit (burst ceiling)", b["cpu_max"], yes)
+        b["mem_mib"] = ask("memory requested, MiB", b["mem_mib"], yes)
+        b["mem_max_mib"] = ask("memory limit, MiB (OOM above)", b["mem_max_mib"], yes)
+        b["warm_seconds"] = ask("seconds to stay warm after a build", b["warm_seconds"], yes)
+    cfg["image"]["extra_packages"] = ask("extra Arch packages for the image (space separated)",
+                                         cfg["image"]["extra_packages"], yes)
+    save_config(cfg)
+    print(f"\nwrote {CONFIG_PATH}")
+
+    print(f"\nSetting up Modal (profile {prof}): deploy app '{cfg['modal']['app']}', Volume "
+          f"'{cfg['modal']['volume']}', object store, ccache"
+          + (", LLVM clone + configure" if lv["enabled"] else "") + (" + clang build" if build_now else "")
+          + ". Steps already done are skipped.")
+    if not yes and not ask("go?", True, False):
+        print("config saved; rerun fatk --init (or just fatk) later")
+        return
+    setup()
+    for d in ("known", "deployed", "manifest"):  # describe the old remote state
+        p = os.path.join(CACHE, d)
+        shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else (os.path.exists(p) and os.unlink(p))
+    deploy_if_needed(force=True)
+    llvm = {}
+    if lv["enabled"]:
+        llvm = {k: lv[k] for k in ("repo", "branch", "upstream", "targets", "projects")}
+        llvm["build"] = build_now
+    billed = Billed("init")
+    res = run_build(fn("init_remote"), progress_queue(), {"jid": f"i{time.time_ns()}", "llvm": llvm}, False)
+    print(cost_line(res, 8, 16384, tag="init"))
+    print(billed.line())
+    if res.get("rc"):
+        die("init failed; fix the error above and rerun fatk --init (finished steps are skipped)", 1)
+    print("\nready. In a kernel tree with a .config:  fatk   (then: vng -r .)")
+
+
+# ---------------------------------------------------------------- other commands
+
+def tool_cmd(arg):
+    deploy_if_needed()
+    if arg in ("--versions", "--targets"):
+        print(fn("info").remote(arg[2:]), end="")
+        return
+    lv = CFG["llvm"]
+    if not lv["enabled"]:
+        die("LLVM is not enabled: run fatk --init and answer yes to building LLVM")
+    src = lv["upstream"] or lv["repo"]
+    print(f"[llvm] fast-forward {lv['branch']} from {src} {lv['upstream_branch']}, then ninja install ->\n"
+          "       /vol/opt/llvm on 32..64 cores. Usually 5-40 min depending on how much changed;\n"
+          "       ~$1.5-3.5/h while compiling. Your fork itself is not pushed.")
+    if input("[llvm] go? [y/N] ").strip().lower() != "y":
+        return
+    billed = Billed("llvm")
+    res = run_build(fn("llvm_update"), progress_queue(),
+                    {"jid": f"l{time.time_ns()}", "branch": lv["branch"], "upstream_branch": lv["upstream_branch"]},
+                    False)
+    print(cost_line(res, 32, 32768, tag="llvm"))
+    print(billed.line())
+    sys.exit(1 if res.get("rc") else 0)
+
+
+def shell_cmd():
+    deploy_if_needed()
+    q = progress_queue()
+    jid = f"s{time.time_ns()}"
+    call = fn("shell_host").spawn(jid=jid)
+    print("[shell] starting container (1 core floor, bursts to 64; ~$0.06/h idle)...", file=sys.stderr)
+    try:
+        tid = q.get(timeout=180, partition=jid)
+    except queue.Empty:
+        call.cancel()
+        die("container did not start within 3 min", 1)
+    rc = modal_cli("container", "exec", "--pty", tid, "--", "bash", "-i").returncode
+    print("[shell] committing /vol and stopping the container...", file=sys.stderr)
+    modal_cli("container", "exec", "--no-pty", tid, "--", "touch", "/tmp/fatk-exit", capture_output=True)
+    try:
+        call.get(timeout=90)  # shell_host commits the Volume, then returns
+        print("[shell] stopped; /vol committed", file=sys.stderr)
+    except Exception as e:
+        call.cancel()
+        print(f"[shell] forced stop ({e}); changes since the last 5-min autocommit may be lost", file=sys.stderr)
+    sys.exit(rc)
+
+
+# ---------------------------------------------------------------- build
+
+def parse_args(argv):
+    o = {"verbose": False, "vmlinux": True, "dry": False, "upstream": None, "make": []}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif a == "-v":
+            o["verbose"] = True
+        elif a == "-n":
+            o["dry"] = True
+        elif a == "--no-vmlinux":
+            o["vmlinux"] = False
+        elif a == "--upstream":
+            o["upstream"] = argv[i + 1]
+            i += 1
+        elif a == "make":
+            o["make"] = argv[i + 1:]
+            break
+        else:
+            die(f"unknown argument {a!r} (make args go after 'make'; see fatk --help)")
+        i += 1
+    for a in o["make"]:
+        if a == "-C" or a.startswith("O="):
+            die("-C / O= are set by fatk (O= is the remote build dir)")
+    return o
+
+
+def build_cmd(argv):
+    o = parse_args(argv)
+    tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd())
+    if not is_kernel_tree(tree):
+        die(f"{tree} doesn't look like a kernel tree")
+    cfg_path = os.path.join(tree, ".config")
+    if not os.path.exists(cfg_path):
+        die(f"no {cfg_path}: configure locally first (e.g. make defconfig / vng --kconfig)")
+    slot = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
+
+    commit, dirty = ship_commit(tree)
+    head = git("rev-parse", "HEAD", cwd=tree)
+    known = load_known()
+    base = nearest_known(tree, known)
+    fetch_url = fetch_ref = ""
+    if base is None:
+        base, fetch_url, fetch_ref = upstream_base(tree, o["upstream"])
+    bundle = make_bundle(tree, commit, base)
+    cpu, mem = sizing()
+    warm_s = int(CFG["build"]["warm_seconds"])
+    print(f"[fatk] {os.path.basename(tree)} @ {head[:12]}{' + local changes' if dirty else ''}, "
+          f"bundle {len(bundle) / 1024:.0f} KiB vs {base[:12]}"
+          f"{f' (fetched on Modal from {fetch_url} {fetch_ref})' if fetch_url else ''}")
+    print(f"[fatk] make {' '.join(o['make']) or '-j<nproc>'} on {cpu[0]:g}..{cpu[1]:g} cores, "
+          f"{mem[0] // 1024}..{mem[1] // 1024} GiB (${cpu[0] * CPU_RATE + mem[0] / 1024 * MEM_RATE:.2f}/h floor, "
+          "more while bursting)")
+    if len(bundle) > 100 << 20:
+        die("bundle over 100 MiB: large untracked files? add them to .gitignore")
+    if o["dry"]:
+        return
+
+    import modal
+    deploy_if_needed()
+    f = fn("build").with_options(cpu=cpu, memory=mem)
+    q = progress_queue()
+    vol = modal.Volume.from_name(CFG["modal"]["volume"])
+    old = local_hashes(tree, slot)
+    kw = dict(slot=slot, base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=bundle, commit=commit,
+              config=open(cfg_path, "rb").read(), make_args=o["make"], have_hashes=old,
+              want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}")
+    t0 = time.time()
+    billed = Billed()
+    res = run_build(f, q, kw, o["verbose"])
+    if res.get("missing_base") and not fetch_url:
+        print("[fatk] build machine lost that base (new Volume/account?); retrying from upstream")
+        save_known([])
+        base, fetch_url, fetch_ref = upstream_base(tree, o["upstream"])
+        kw.update(base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=make_bundle(tree, commit, base),
+                  jid=f"j{time.time_ns()}")
+        res = run_build(f, q, kw, o["verbose"])
+    if not res.get("missing_base"):
+        save_known(known + [base, head])  # both are now in the remote object store
+    if res.get("rc"):
+        print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
+        print(billed.line())
+        die(f"build failed after {time.time() - t0:.0f}s", 1)
+    download.bytes = 0
+    if res.get("tarball"):
+        download(vol, tree, res)
+    save_manifest(tree, slot, old, res.get("hashes", {}))
+    if ".config.fatk" in res.get("sent", []):
+        print("[fatk] note: olddefconfig changed your config remotely; see .config.fatk (your .config untouched)")
+    print(cost_line(res, cpu[0], mem[0], download.bytes, warm_s=warm_s))
+    print(billed.line(settle=10))
+    print(f"[fatk] done in {time.time() - t0:.0f}s (src {res.get('src_s', 0):.0f}s, "
+          f"make {res.get('build_s', 0):.0f}s). Boot: vng -r .")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    if argv == ["--version"]:
+        print(f"fatk {__version__}")
+        return
+    if argv[:1] == ["--init"]:
+        return init_cmd(argv[1:])
+    if argv[:1] == ["--check"]:
+        setup(required=False)
+        tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd())
+        print(KERNEL_TREE_HELP + "\n")
+        sys.exit(0 if check_tree(tree, argv[1] if len(argv) > 1 else None) else 1)
+    setup()
+    if argv == ["--cost"]:
+        return cost_cmd()
+    if argv in (["--versions"], ["--targets"], ["--update-clang"]):
+        return tool_cmd(argv[0])
+    if argv == ["--shell"]:
+        return shell_cmd()
+    return build_cmd(argv)
+
+
+if __name__ == "__main__":
+    main()

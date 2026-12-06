@@ -1,0 +1,486 @@
+"""fatk's Modal app: remote Linux kernel (and LLVM) builds. Deployed by the `fatk` client.
+
+Deploy-time settings come from environment variables that the client sets for `modal deploy`. They
+are baked into the image env, so the module resolves the same names when imported in a container:
+  FATK_APP, FATK_VOLUME, FATK_WARM_SECONDS, FATK_EXTRA_PKGS
+
+Volume layout (mounted at /vol):
+  /vol/linux.git    bare repo: upstream bases (shallow) + the synthetic commits fatk ships
+  /vol/ccache       compiler cache, persists across containers (CCACHE_DIR)
+  /vol/work/llvm-project   LLVM checkout (fatk --init / --update-clang)
+  /vol/opt/llvm     clang installed from it, first on PATH
+  /vol/out/fatk/    transient artifact tarballs, deleted by the client after download
+
+Per build: make sure the base commit is in /vol/linux.git (fetch from upstream if not), fetch
+the client's bundle, then update the checkout in /build/<slot>/src. Only files that changed
+are rewritten, so a warm container builds incrementally. Then make O=/build/<slot>/out, and
+tar up the artifacts that changed compared with what the client already has.
+"""
+import hashlib
+import resource
+import os
+import shlex
+import subprocess
+import threading
+import time
+
+import modal
+
+VOL = "/vol"
+GIT_DIR = f"{VOL}/linux.git"
+PROGRESS_Q = "fatk-progress"
+
+APP_NAME = os.environ.get("FATK_APP", "fatk")
+VOL_NAME = os.environ.get("FATK_VOLUME", "fatk")
+WARM_S = int(os.environ.get("FATK_WARM_SECONDS", "300"))
+EXTRA_PKGS = os.environ.get("FATK_EXTRA_PKGS", "").strip()
+
+# Arch Linux: current gcc/binutils/pahole, close to what most kernel developers run. Arch's python is
+# enough for Modal's runtime (add_python trips over Arch's /usr/local/sbin symlink).
+PKGS = (
+    "python base-devel bc cpio flex bison openssl libelf pahole ccache git perl kmod rsync zstd xz lz4 "
+    "elfutils cmake ninja clang lld llvm bpf gdb strace htop tmux neovim ripgrep fd b4 man-db"
+)
+image = modal.Image.from_registry(
+    "archlinux:latest",
+    setup_dockerfile_commands=[f"RUN pacman -Syu --noconfirm --needed {PKGS} && pacman -Scc --noconfirm"],
+)
+if EXTRA_PKGS:
+    image = image.run_commands(f"pacman -Syu --noconfirm --needed {EXTRA_PKGS} && pacman -Scc --noconfirm")
+image = image.env({"FATK_APP": APP_NAME, "FATK_VOLUME": VOL_NAME, "FATK_WARM_SECONDS": str(WARM_S),
+                   "FATK_EXTRA_PKGS": EXTRA_PKGS})
+vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True, version=2)
+app = modal.App(APP_NAME, image=image)
+
+ENV = {
+    "PATH": f"{VOL}/opt/llvm/bin:/usr/local/bin:/usr/bin",
+    "CCACHE_DIR": f"{VOL}/ccache", "CCACHE_MAXSIZE": "200G", "CCACHE_COMPRESS": "1",
+    "CCACHE_COMPILERCHECK": "content", "CCACHE_BASEDIR": "/build", "CCACHE_NOHASHDIR": "1",
+    "CCACHE_SLOPPINESS": "time_macros,include_file_mtime,include_file_ctime",
+    "KBUILD_BUILD_TIMESTAMP": "1970-01-01", "KBUILD_BUILD_USER": "kbuild", "KBUILD_BUILD_HOST": "fatk",
+    "HOME": "/root", "LANG": "C.UTF-8",
+}
+
+# In-tree paths (relative to O=) that `vng -r` / gdb / bpftool want after a build.
+ARTIFACTS = ["arch/x86/boot/bzImage", "vmlinux", "System.map", "Module.symvers", "modules.order",
+             "modules.builtin", "modules.builtin.modinfo", "include/config/kernel.release"]
+
+
+class Progress:
+    """Phase messages go out immediately; make output is condensed to one line every `every` s.
+    The full log stays on the container; its tail is sent on failure (or everything with verbose)."""
+
+    def __init__(self, jid, verbose, every=10):
+        self.q = modal.Queue.from_name(PROGRESS_Q, create_if_missing=True)
+        self.jid, self.verbose, self.every = jid, verbose, every
+        self.lines, self.last, self.n_obj, self.t0 = [], "", 0, time.time()
+        self.lock = threading.Lock()
+
+    def say(self, msg):
+        self.q.put(msg, partition=self.jid)
+
+    def run(self, cmd, cwd=None, quiet=False):
+        """Run cmd (bash), keep its output, report a progress line every `every` seconds."""
+        p = subprocess.Popen(["bash", "-c", "set -o pipefail; " + cmd], cwd=cwd, env={**os.environ, **ENV}, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1, errors="replace")
+        stop = threading.Event()
+
+        def ticker():
+            t = time.time()
+            while not stop.wait(self.every):
+                with self.lock:
+                    last, n = self.last, self.n_obj
+                if not quiet and last:
+                    self.say(f"[{time.time() - t:4.0f}s] {n:5d} built | {last}")
+
+        th = threading.Thread(target=ticker, daemon=True)
+        th.start()
+        batch, flushed = [], time.time()
+        start = len(self.lines)
+        for line in p.stdout:
+            line = line.rstrip("\n")
+            with self.lock:
+                self.lines.append(line)
+                if line.strip():
+                    self.last = line.strip()[:160]
+                if line.startswith(("  CC ", "  AS ", "  LD ")):
+                    self.n_obj += 1
+            if self.verbose:
+                batch.append(line)
+                if len(batch) >= 200 or time.time() - flushed > 0.5:
+                    self.q.put_many(batch, partition=self.jid)
+                    batch, flushed = [], time.time()
+        if batch:
+            self.q.put_many(batch, partition=self.jid)
+        rc = p.wait()
+        stop.set()
+        if rc and not self.verbose:
+            out = self.lines[start:]
+            errs = [l for l in out if "error" in l.lower() or "undefined reference" in l]
+            self.say("---- errors ----" if errs else "---- output tail ----")
+            for l in (errs[:40] + ["---- tail ----"] + out[-25:]) if errs else out[-60:]:
+                self.say(l)
+        return rc
+
+    def close(self):
+        self.say(None)
+
+
+def have(sha):
+    return subprocess.run(["git", f"--git-dir={GIT_DIR}", "cat-file", "-e", f"{sha}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def ensure_base(pr, base, fetch_url, fetch_ref):
+    if not os.path.isdir(GIT_DIR):
+        subprocess.run(["git", "init", "--bare", "-q", GIT_DIR], check=True)
+        subprocess.run(["git", f"--git-dir={GIT_DIR}", "config", "gc.auto", "0"], check=True)
+    if have(base):
+        return
+    if not fetch_url:
+        raise LookupError(f"base {base[:12]} is not on the build machine")
+    pr.say(f"[fatk] fetching base {base[:12]} from {fetch_url} ({fetch_ref}); one-time per upstream move")
+    g = f"git --git-dir={GIT_DIR} fetch -q --no-tags"
+    url, ref = shlex.quote(fetch_url), shlex.quote(fetch_ref)
+    tries = [f"{g} --depth=1 {url} +{ref}:refs/upstream/{ref}"]
+    tries += [f"{g} --deepen={n} {url} +{ref}:refs/upstream/{ref}" for n in (100, 1000, 10000)]
+    tries += [f"{g} --depth=1 {url} {base}"]
+    for cmd in tries:
+        pr.run(cmd, quiet=True)
+        if have(base):
+            vol.commit()
+            return
+    raise RuntimeError(f"base {base[:12]} not found at {fetch_url} {fetch_ref}: push it there, or pass --upstream")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# The client overrides cpu/memory per call with (request, limit) tuples; Modal bills max(request, use).
+# The container stays warm for WARM_S so the next edit-compile is incremental against the checkout
+# and objects kept on its local disk.
+@app.function(volumes={VOL: vol}, cpu=(16, 64), memory=(16384, 131072), timeout=2 * 3600,
+              scaledown_window=WARM_S)
+def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
+          config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool):
+    pr = Progress(jid, verbose)
+    t0 = time.time()
+    root = f"/build/{slot}"
+    src, obj, index = f"{root}/src", f"{root}/out", f"{root}/index"
+    ncpu = os.cpu_count()
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    res = {"rc": 1}
+    try:
+        warm = os.path.exists(index)
+        pr.say(f"[fatk] {'warm' if warm else 'cold'} container, {ncpu} threads")
+        try:
+            vol.reload()  # see bases/ccache committed by other containers since this one started
+        except Exception as e:
+            pr.say(f"[fatk] volume reload skipped: {e}")
+        ensure_base(pr, base, fetch_url, fetch_ref)
+
+        os.makedirs(src, exist_ok=True)
+        open(f"{root}/b.bundle", "wb").write(bundle)
+        git = f"git --git-dir={GIT_DIR}"
+        rc = pr.run(f"{git} fetch -q {root}/b.bundle +refs/fatk/ship:refs/fatk/{slot}", quiet=True)
+        # One-way read-tree with a private index: rewrites only paths whose content changed (and deletes
+        # removed ones), so unchanged files keep their mtimes and make stays incremental. Never touches
+        # the bare repo's HEAD, so several slots can share it.
+        rc = rc or pr.run(f"GIT_INDEX_FILE={index} {git} --work-tree={src} read-tree -u --reset {commit}",
+                          quiet=True)
+        if rc:
+            raise RuntimeError("checkout failed")
+        # Guard: src must equal the shipped tree exactly. read-tree only fixes paths it knows about, so
+        # also look for drift (edited files) and strays (files not in the tree, e.g. a tool that wrote
+        # into src); repair both. Cheap on a warm checkout: stat-only on local disk.
+        g = f"GIT_INDEX_FILE={index} {git} --work-tree={src}"
+        drift = subprocess.run(f"{g} update-index -q --refresh >/dev/null; {g} diff-files --name-only; "
+                               f"{g} ls-files -o --directory", shell=True, capture_output=True, text=True).stdout.split()
+        if drift:
+            pr.say(f"[fatk] remote checkout drifted ({len(drift)} paths, e.g. {drift[0]}); restoring")
+            if pr.run(f"{g} checkout-index -a -f -q && {g} clean -fdxq", quiet=True):
+                raise RuntimeError("could not restore the checkout")
+        os.makedirs(obj, exist_ok=True)
+        cfg = f"{obj}/.config"
+        changed_cfg = not os.path.exists(cfg) or open(cfg, "rb").read() != config
+        if changed_cfg:
+            open(cfg, "wb").write(config)
+        t_src = time.time()
+        pr.say(f"[fatk] source ready in {t_src - t0:.0f}s ({'config changed' if changed_cfg else 'same config'})")
+
+        # Only what remote building needs is added: -C/O= and a ccache'd compiler (unless you chose CC=,
+        # or LLVM=1 -> ccache'd clang, which is your /vol/opt/llvm one). Your args go through verbatim,
+        # with no -j added; bare `fatk` = make -j<nproc>.
+        if any(a.startswith(("CC=", "HOSTCC=")) for a in make_args):
+            cc = ""
+        elif any(a.startswith("LLVM=") and a != "LLVM=0" for a in make_args):
+            cc = 'CC="ccache clang" HOSTCC="ccache clang"'
+        else:
+            cc = 'CC="ccache gcc" HOSTCC="ccache gcc"'
+        mk = f"make -C {src} O={obj} {cc}"
+        if changed_cfg:
+            rc = pr.run(f"{mk} -j{ncpu} olddefconfig", quiet=True)
+        user = " ".join(shlex.quote(a) for a in make_args) if make_args else f"-j{ncpu}"
+        pr.say(f"[fatk] make {user}")
+        rc = rc or pr.run(f"{mk} {user}")
+        t_build = time.time()
+        pr.say(f"[fatk] make {'ok' if not rc else f'failed ({rc})'} in {t_build - t_src:.0f}s")
+        pr.run("ccache -s | grep -E '^ *(Hits|Misses)' | head -2 | tr -s ' '", quiet=True)
+        for l in pr.lines[-2:]:
+            pr.say(f"[fatk] ccache {l.strip()}")
+        res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src)
+        if rc:
+            return res
+
+        # Artifacts in in-tree layout; .ko from modules.order (debug-stripped copies).
+        files = [a for a in ARTIFACTS if os.path.exists(f"{obj}/{a}") and (want_vmlinux or a != "vmlinux")]
+        stage = f"{root}/stage"
+        subprocess.run(["rm", "-rf", stage])
+        mo = f"{obj}/modules.order"
+        if os.path.exists(mo):
+            for l in open(mo).read().split():
+                ko = l[:-2] + ".ko" if l.endswith(".o") else l
+                if os.path.exists(f"{obj}/{ko}"):
+                    os.makedirs(os.path.dirname(f"{stage}/{ko}"), exist_ok=True)
+                    subprocess.run(["strip", "--strip-debug", "-o", f"{stage}/{ko}", f"{obj}/{ko}"], check=True)
+                    files.append(ko)
+        if open(cfg, "rb").read() != config:
+            os.makedirs(stage, exist_ok=True)
+            subprocess.run(["cp", cfg, f"{stage}/.config.fatk"], check=True)
+            files.append(".config.fatk")
+        hashes, send = {}, []
+        for f in files:
+            p = f"{stage}/{f}" if os.path.exists(f"{stage}/{f}") else f"{obj}/{f}"
+            hashes[f] = sha256(p)
+            if have_hashes.get(f) != hashes[f]:
+                send.append(f)
+        res["hashes"], res["sent"] = hashes, send
+        if send:
+            # Prefer the stripped/staged copy of a path; tar both trees, stage last so it wins.
+            in_stage = [f for f in send if os.path.exists(f"{stage}/{f}")]
+            in_obj = [f for f in send if f not in in_stage]
+            os.makedirs(f"{VOL}/out/fatk", exist_ok=True)
+            tarball = f"{VOL}/out/fatk/{jid}.tar.zst"
+            lists = []
+            for d, fl in ((obj, in_obj), (stage, in_stage)):
+                if fl:
+                    open(f"{root}/list-{len(lists)}", "w").write("\n".join(fl) + "\n")
+                    lists.append(f"-C {d} -T {root}/list-{len(lists)}")
+            rc = pr.run(f"tar -cf - {' '.join(lists)} | zstd -q -T0 -3 -o {tarball}", quiet=True)
+            res["tarball"] = tarball[len(VOL) + 1:]
+            res["tar_bytes"] = os.path.getsize(tarball)
+            res["rc"] = rc
+        pr.say(f"[fatk] {len(send)}/{len(files)} artifacts changed"
+               + (f", {res.get('tar_bytes', 0) / 2**20:.0f} MiB to download" if send else ""))
+        return res
+    except Exception as e:
+        pr.say(f"[fatk] error: {e}")
+        res.update(rc=1, missing_base=isinstance(e, LookupError))
+        return res
+    finally:
+        vol.commit()  # ccache + any fetched base persist for the next container
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        res["wall_s"] = time.time() - t0
+        res["cpu_s"] = (ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime)  # thread-seconds
+        res["ncpu"] = ncpu
+        pr.say(f"[fatk] remote done in {res['wall_s']:.0f}s, {res['cpu_s'] / max(res['wall_s'], 1):.1f} threads busy on average")
+        pr.close()
+
+
+INFO_CMDS = {
+    "versions": r"""
+echo "kernel (host, gVisor):  $(uname -r)"; . /etc/os-release; echo "os:                     $PRETTY_NAME (image)"
+echo "gcc:                    $(gcc --version | head -1)"
+echo "clang:                  $(clang --version | head -1)   [$(command -v clang)]"
+echo "binutils ld:            $(ld --version | head -1)"
+echo "lld:                    $(ld.lld --version | head -1)"
+echo "glibc:                  $(ldd --version | head -1)"
+echo "libstdc++ / gcc-libs:   $(pacman -Q gcc-libs)"
+echo "libelf / elfutils:      $(pacman -Q libelf)"
+echo "zlib / zstd:            $(pacman -Q zlib zstd | tr '\n' ' ')"
+echo "pahole:                 $(pahole --version)"
+echo "make:                   $(make --version | head -1)"
+echo "ccache:                 $(ccache --version | head -1), cache $(du -sh /vol/ccache 2>/dev/null | cut -f1) in /vol/ccache"
+echo "python:                 $(python3 --version)"
+echo "bpftool:                $(bpftool version 2>/dev/null | head -1)"
+echo "container CPUs visible: $(nproc)"
+""",
+    "targets": r"""
+echo "clang: $(clang --version | head -1)"; echo
+echo "Backends built in, from llc --version ($(command -v llc)):"
+llc --version | sed -n '/Registered Targets:/,$p' | tail -n +2
+""",
+}
+
+
+@app.function(volumes={VOL: vol}, cpu=0.25, memory=1024, timeout=120)
+def info(what: str) -> str:
+    env = {**os.environ, **ENV}
+    r = subprocess.run(["bash", "-c", INFO_CMDS[what]], env=env, capture_output=True, text=True)
+    return r.stdout + r.stderr
+
+
+LLVM_SRC = f"{VOL}/work/llvm-project"
+
+
+@app.function(volumes={VOL: vol}, cpu=(32, 64), memory=(32768, 131072), timeout=4 * 3600)
+def llvm_update(jid: str, branch: str = "main", upstream_branch: str = "main", pull: bool = True):
+    """Fast-forward the LLVM checkout's `branch` from upstream (remote `upstream` if configured, else
+    `origin`) `upstream_branch`, then ninja install into /vol/opt/llvm with the existing build/."""
+    pr = Progress(jid, verbose=False)
+    t0 = time.time()
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    res = {"rc": 1}
+    try:
+        try:
+            vol.reload()
+        except Exception:
+            pass
+        g = f"git -C {LLVM_SRC}"
+        old = subprocess.run(f"{g} rev-parse --short HEAD", shell=True, capture_output=True, text=True).stdout.strip()
+        if pull:
+            cur = subprocess.run(f"{g} branch --show-current", shell=True, capture_output=True, text=True).stdout.strip()
+            dirty = subprocess.run(f"{g} status --porcelain --untracked-files=no", shell=True,
+                                   capture_output=True, text=True).stdout.strip()
+            if cur != branch or dirty:
+                raise RuntimeError(f"llvm-project is on {cur!r}{' with local changes' if dirty else ''}, "
+                                   f"not {branch!r}; not pulling (fix it in fatk --shell)")
+            remote = "upstream" if subprocess.run(f"{g} remote get-url upstream", shell=True,
+                                                  capture_output=True).returncode == 0 else "origin"
+            pr.say(f"[llvm] fetching {remote} {upstream_branch}")
+            if pr.run(f"{g} fetch -q {remote} {shlex.quote(upstream_branch)} && {g} merge -q --ff-only FETCH_HEAD",
+                      quiet=True):
+                raise RuntimeError(f"fast-forward failed: {branch} has diverged from {remote}/{upstream_branch}")
+        new = subprocess.run(f"{g} log -1 --format='%h %cs %s'", shell=True, capture_output=True, text=True).stdout.strip()
+        n = subprocess.run(f"{g} rev-list --count {old}..HEAD", shell=True, capture_output=True, text=True).stdout.strip()
+        pr.say(f"[llvm] {old} -> {new} ({n} new upstream commits)")
+        os.environ.update(CCACHE_BASEDIR=LLVM_SRC, CCACHE_SLOPPINESS="time_macros")
+        rc = pr.run(f"ninja -C {LLVM_SRC}/build install")
+        res.update(rc=rc, head=new)
+        pr.say(f"[llvm] {'installed to /vol/opt/llvm' if not rc else f'ninja failed ({rc})'}")
+        return res
+    except Exception as e:
+        pr.say(f"[llvm] error: {e}")
+        return res
+    finally:
+        vol.commit()
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        res["wall_s"] = time.time() - t0
+        res["cpu_s"] = (ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime)
+        pr.say(f"[llvm] done in {res['wall_s']:.0f}s")
+        pr.close()
+
+
+@app.function(volumes={VOL: vol}, cpu=(8, 64), memory=(16384, 131072), timeout=4 * 3600)
+def init_remote(jid: str, llvm: dict):  # llvm = {} to skip LLVM
+    """Idempotent bootstrap of the Volume: every step checks first and skips what already exists."""
+    pr = Progress(jid, verbose=False)
+    t0 = time.time()
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    res = {"rc": 1}
+
+    def step(name, done, cmd=None, fn=None):
+        if done:
+            pr.say(f"[init] {name}: already there")
+            return
+        pr.say(f"[init] {name} ...")
+        if (pr.run(cmd) if cmd else fn()):
+            raise RuntimeError(f"{name} failed")
+        vol.commit()
+
+    try:
+        try:
+            vol.reload()
+        except Exception:
+            pass
+        for d in ("ccache", "work", "opt/llvm", "out/fatk"):
+            os.makedirs(f"{VOL}/{d}", exist_ok=True)
+        step("kernel object store /vol/linux.git", os.path.isdir(f"{GIT_DIR}/objects"),
+             f"git init --bare -q {GIT_DIR} && git --git-dir={GIT_DIR} config gc.auto 0")
+        if llvm:
+            q = shlex.quote
+            clone = (f"git clone --progress -b {q(llvm['branch'])} {q(llvm['repo'])} {LLVM_SRC} 2>&1 | tr '\\r' '\\n'")
+            if llvm.get("upstream"):
+                clone += f" && git -C {LLVM_SRC} remote add upstream {q(llvm['upstream'])}"
+            step(f"clone {llvm['repo']} ({llvm['branch']}) -> /vol/work/llvm-project",
+                 os.path.isdir(f"{LLVM_SRC}/.git"), clone)
+            bld = f"{LLVM_SRC}/build"
+            step("configure llvm build/ (Release+assertions, gcc, lld, ccache)", os.path.exists(f"{bld}/build.ninja"),
+                 f"cmake -S {LLVM_SRC}/llvm -B {bld} -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON "
+                 f"-DLLVM_ENABLE_PROJECTS={q(llvm['projects'])} -DLLVM_TARGETS_TO_BUILD={q(llvm['targets'])} "
+                 f"-DLLVM_USE_LINKER=lld -DLLVM_CCACHE_BUILD=ON -DCMAKE_INSTALL_PREFIX={VOL}/opt/llvm "
+                 f"-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DLLVM_PARALLEL_LINK_JOBS=16")
+            if llvm.get("build", True):
+                os.environ.update(CCACHE_BASEDIR=LLVM_SRC, CCACHE_SLOPPINESS="time_macros")
+                step("build + install clang -> /vol/opt/llvm", os.path.exists(f"{VOL}/opt/llvm/bin/clang"),
+                     f"ninja -C {bld} install")
+        else:
+            pr.say("[init] LLVM disabled; kernel builds use gcc, LLVM=1 uses the image's Arch clang")
+        pr.run(f"(clang --version | head -1; du -sh {VOL}/ccache {GIT_DIR}) 2>/dev/null", quiet=True)
+        for l in pr.lines[-3:]:
+            pr.say(f"[init] {l}")
+        res["rc"] = 0
+        pr.say("[init] ready")
+        return res
+    except Exception as e:
+        pr.say(f"[init] error: {e}")
+        return res
+    finally:
+        vol.commit()
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        res["wall_s"] = time.time() - t0
+        res["cpu_s"] = (ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime)
+        pr.close()
+
+
+SHELL_RC = """
+export PATH={path} CCACHE_DIR={ccache} CCACHE_MAXSIZE=200G CCACHE_COMPRESS=1 CCACHE_COMPILERCHECK=content
+export LANG=C.UTF-8 TERM=xterm-256color EDITOR=nvim
+PS1='\\[\\e[33m\\]fatk-shell\\[\\e[0m\\] \\w \\$ '
+echo "fatk shell: $(nproc) CPUs visible. Only /vol persists (work/, opt/llvm, ccache, linux.git)."
+echo "Packages you pacman -S vanish on exit: list them in [image] extra_packages in ~/.config/fatk/config.toml."
+echo "On exit, fatk commits /vol so other containers see your changes."
+cd /vol/work
+"""
+
+
+@app.function(volumes={VOL: vol}, cpu=(1, 64), memory=(2048, 131072), timeout=12 * 3600,
+              single_use_containers=True)
+def shell_host(jid: str, idle_minutes: int = 10):
+    """Holds a container open for `modal container exec`; exits after idle_minutes with no exec'd process."""
+    try:
+        vol.reload()
+    except Exception:
+        pass
+    open("/root/.bashrc", "w").write(SHELL_RC.format(path=ENV["PATH"], ccache=ENV["CCACHE_DIR"]))
+    q = modal.Queue.from_name(PROGRESS_Q, create_if_missing=True)
+    q.put(os.environ.get("MODAL_TASK_ID", ""), partition=jid)
+    me = {os.getpid(), 1}
+    last_busy, t_commit = time.time(), time.time()
+    while True:
+        time.sleep(15)
+        others = []
+        for p in os.listdir("/proc"):
+            if p.isdigit() and int(p) not in me:
+                try:
+                    cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+                except OSError:
+                    continue
+                if cmd and "modal._container_entrypoint" not in cmd and "dumb-init" not in cmd:
+                    others.append(cmd)
+        if others:
+            last_busy = time.time()
+        if time.time() - t_commit > 300:
+            try:
+                vol.commit()
+            except Exception:
+                pass
+            t_commit = time.time()
+        if os.path.exists("/tmp/fatk-exit") or time.time() - last_busy > idle_minutes * 60:
+            break
+    vol.commit()

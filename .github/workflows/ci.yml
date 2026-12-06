@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Lint
+        run: uvx ruff check src
+      - name: Build sdist + wheel
+        run: uv build
+      - name: Install the wheel as a uv tool
+        run: uv tool install --python ${{ matrix.python }} dist/*.whl
+      - name: CLI smoke test
+        run: |
+          fatk --version
+          fatk --help > /dev/null
+      - name: Dry run against a fake kernel tree (no Modal access needed)
+        run: |
+          set -eux
+          export FATK_CONFIG=$RUNNER_TEMP/fatk.toml
+          printf '[modal]\nprofile = ""\nvolume = "ci"\n' > "$FATK_CONFIG"
+          git config --global user.name ci && git config --global user.email ci@example.com
+          git config --global init.defaultBranch main
+          git init -q "$RUNNER_TEMP/up" && cd "$RUNNER_TEMP/up"
+          echo 'obj-y += x.o' > Kbuild && echo 'all:' > Makefile && git add . && git commit -qm base
+          git clone -q "$RUNNER_TEMP/up" "$RUNNER_TEMP/tree" && cd "$RUNNER_TEMP/tree"
+          touch .config && echo change >> Makefile && echo new > untracked.c
+          fatk -n | tee out.txt
+          grep -q 'local changes' out.txt

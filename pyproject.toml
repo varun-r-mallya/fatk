@@ -1,0 +1,41 @@
+[project]
+name = "fatk"
+dynamic = ["version"]
+description = "Offload Linux kernel (and LLVM) compilation to Modal: edit locally, build on a big remote box, get the artifacts back"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Varun R Mallya" }]
+keywords = ["linux", "kernel", "kbuild", "llvm", "clang", "modal", "remote-build", "ccache"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Operating System Kernels :: Linux",
+]
+dependencies = ["modal>=1.4"]
+
+[project.urls]
+Homepage = "https://github.com/varun-r-mallya/fatk"
+Issues = "https://github.com/varun-r-mallya/fatk/issues"
+
+[project.scripts]
+fatk = "fatk.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/fatk/__init__.py"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F"]
