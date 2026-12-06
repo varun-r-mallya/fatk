@@ -8,6 +8,10 @@
                                 container stops 1 min after (~$3.5/h while it runs)
   fatk --get-vmlinux            fetch the last build's vmlinux now (for gdb, crash, bpftool, selftests)
   fatk -n                       show what would be sent; starts nothing
+  fatk --clean ...              build from an empty build dir (no warm state, no snapshot); ccache still used
+  fatk --no-ccache ...          compile every file for real; fresh results replace the ccache entries
+  fatk --forget                 drop this tree's remote state (snapshot, stored vmlinux, artifact records);
+                                the next build starts clean
   fatk -p ...                   print a cost profile after the build: time, CPU use and cost per
                                 phase, and what other core requests would have cost
   fatk --profile [N]            show the profile of the last (or N-th last) build again
@@ -864,6 +868,31 @@ def tree_and_slot():
     return tree, re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(tree)) + "-" + hashlib.sha1(tree.encode()).hexdigest()[:8]
 
 
+def clean_marker(slot):
+    return os.path.join(CACHE, "manifest", slot + ".clean")
+
+
+def forget_cmd():
+    """Drop this tree's remote state; the next build starts from an empty build dir (ccache stays)."""
+    import modal
+    tree, slot = tree_and_slot()
+    vol = modal.Volume.from_name(CFG["modal"]["volume"])
+    gone = []
+    for path in (f"snap/{slot}.tar.zst", f"out/fatk/{slot}"):
+        try:
+            vol.remove_file(path, recursive=True)
+            gone.append(path)
+        except Exception:
+            pass  # not there
+    for f in (manifest_path(slot), os.path.join(CACHE, "manifest", slot + ".vmlinux")):
+        if os.path.exists(f):
+            os.unlink(f)
+    os.makedirs(os.path.dirname(clean_marker(slot)), exist_ok=True)
+    open(clean_marker(slot), "w").close()  # a warm container may still hold the tree: next build discards it
+    print(f"[fatk] forgot {os.path.basename(tree)}: removed {', '.join(gone) or 'nothing stored remotely'}; "
+          "the next build starts from an empty build dir (ccache is kept; --no-ccache bypasses it)")
+
+
 def get_vmlinux_cmd():
     import modal
     tree, slot = tree_and_slot()
@@ -946,7 +975,7 @@ def profile_cmd(argv):
 
 def parse_args(argv):
     o = {"verbose": False, "vmlinux": bool(CFG["build"].get("download_vmlinux", True)), "dry": False,
-         "upstream": None, "make": [], "profile": False, "fast": False}
+         "upstream": None, "make": [], "profile": False, "fast": False, "clean": False, "no_ccache": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -961,6 +990,10 @@ def parse_args(argv):
             o["profile"] = True
         elif a == "--fast":
             o["fast"] = True
+        elif a == "--clean":
+            o["clean"] = True
+        elif a == "--no-ccache":
+            o["no_ccache"] = True
         elif a == "--no-vmlinux":
             o["vmlinux"] = False
         elif a == "--vmlinux":
@@ -1051,7 +1084,8 @@ def build_cmd(argv):
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}",
               vmlinux_base=old.get("vmlinux", "") if os.path.exists(os.path.join(tree, "vmlinux")) else "",
               label=head[:12] + ("+" if dirty else ""), subdir=subdir, overlay=overlay,
-              snapshot=bool(CFG["build"].get("snapshot", True)), snapshot_sync=o["fast"])
+              snapshot=bool(CFG["build"].get("snapshot", True)), snapshot_sync=o["fast"],
+              clean=o["clean"] or os.path.exists(clean_marker(slot)), no_ccache=o["no_ccache"])
     t0 = time.time()
     billed = Billed()
     res = run_build(f, q, kw, o["verbose"], eta)
@@ -1064,6 +1098,8 @@ def build_cmd(argv):
         res = run_build(f, q, kw, o["verbose"], eta)
     if not res.get("missing_base"):
         save_known(known + [base, head])  # both are now in the remote object store
+    if res.get("rc") == 0 and os.path.exists(clean_marker(slot)):
+        os.unlink(clean_marker(slot))
     if res.get("rc"):
         prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0}, slot, key)
         print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
@@ -1138,6 +1174,8 @@ def main():
         return profile_cmd(argv[1:])
     if argv == ["--get-vmlinux"]:
         return get_vmlinux_cmd()
+    if argv == ["--forget"]:
+        return forget_cmd()
     if argv == ["--release"]:
         return release_cmd()
     return build_cmd(argv)

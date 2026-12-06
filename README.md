@@ -75,6 +75,9 @@ fatk --release            # stop the idle container at the end of the session
 | `fatk -p ...` | print a cost and time profile after the build |
 | `fatk --no-vmlinux` | skip the vmlinux download for this build |
 | `fatk -n` | dry run: show what would be sent |
+| `fatk --clean ...` | build from an empty build directory (no warm state, no snapshot); ccache still used |
+| `fatk --no-ccache ...` | compile every file for real; fresh results replace the ccache entries |
+| `fatk --forget` | drop this tree's remote state (snapshot, stored vmlinux, artifact records) |
 | `fatk --get-vmlinux` | download the last build's vmlinux |
 | `fatk --profile [N]` | show a saved profile |
 | `fatk --cost` | billed cost per app (today, this hour) and month to date |

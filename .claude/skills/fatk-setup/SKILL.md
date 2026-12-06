@@ -68,6 +68,8 @@ fatk --release       # end of session: idle time is the biggest cost
 | Booted kernel "looks old" | fatk < 0.2.0 stamped every build identically | upgrade; check `/proc/version`; `vng --dry-run -r .` shows which image QEMU gets |
 | Download very slow | user's own bandwidth (Modal egress is free up to 1 TiB/month) | normal: vmlinux comes as a delta; `--no-vmlinux` when only booting |
 | Build much slower than usual | ccache invalidated: `.config`, flags or compiler changed (a new image can bring a new gcc) | expected once; the per-build ccache hit line confirms it |
+| Build behaves strangely, stale objects suspected | leftover warm or snapshot state | `fatk --clean` (fresh build dir, ccache kept); `fatk --forget` drops the tree's remote state |
+| Wrong code suspected from the compiler cache | a bad ccache entry | `fatk --no-ccache` recompiles everything and refreshes the cache |
 | `fatk --mcp` says the server is off | off by default | install `fatk[mcp]`, set `[mcp] enabled = true` (and `allow_fast` if wanted) |
 
 ## Cost tuning

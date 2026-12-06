@@ -66,10 +66,11 @@ def make_server(allow_fast=False):
         "(typically $0.02-0.10 per build). dry_run=true shows what would be sent and starts nothing. "
         "Can take several minutes."))
     def build(tree: str, make_args: list[str] | None = None, fast: bool = False, vmlinux: bool = True,
-              profile: bool = False, dry_run: bool = False) -> str:
+              profile: bool = False, dry_run: bool = False, clean: bool = False) -> str:
         if fast and not allow_fast:
             return "refused: fast builds need [mcp] allow_fast = true in ~/.config/fatk/config.toml"
         args = (["--fast"] if fast else []) + (["-p"] if profile else []) + ([] if vmlinux else ["--no-vmlinux"])
+        args += ["--clean"] if clean else []
         args += ["-n"] if dry_run else []
         if make_args:
             args += ["make", *make_args]

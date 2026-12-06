@@ -286,11 +286,16 @@ def snapshot_after(slot, wanted, sync, pr, res):
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool,
           vmlinux_base: str = "", label: str = "", subdir: str = "", overlay: str = "",
-          snapshot: bool = True, snapshot_sync: bool = False):
+          snapshot: bool = True, snapshot_sync: bool = False, clean: bool = False, no_ccache: bool = False):
     # Identify each build in the booted kernel: /proc/version shows "(kbuild@fatk-<commit>[+]) ... <time>".
     # Only init/version-timestamp.o depends on these, so ccache and incremental builds are unaffected.
     ENV["KBUILD_BUILD_HOST"] = f"fatk-{label}" if label else "fatk"
     ENV["KBUILD_BUILD_TIMESTAMP"] = time.strftime("%a %b %d %H:%M:%S UTC %Y", time.gmtime())
+    # --no-ccache: compile everything for real; fresh results replace the cache entries (CCACHE_RECACHE)
+    if no_ccache:
+        ENV["CCACHE_RECACHE"] = "1"
+    else:
+        ENV.pop("CCACHE_RECACHE", None)
     sm = Sampler()
     pr = Progress(jid, verbose, sampler=sm)
     t0 = time.time()
@@ -303,6 +308,9 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         pr.say("[fatk] waiting for this container's snapshot of the previous build to finish")
     with SNAP_LOCK:
         pass
+    if clean and os.path.exists(root):
+        pr.say("[fatk] --clean: discarding this tree's build directory in this container")
+        subprocess.run(["rm", "-rf", root])
     warm = os.path.exists(index)
     try:
         pr.say(f"[fatk] {'warm' if warm else 'cold'} container, {ncpu} threads")
@@ -310,7 +318,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             vol.reload()  # see bases/ccache committed by other containers since this one started
         except Exception as e:
             pr.say(f"[fatk] volume reload skipped: {e}")
-        if not warm and snapshot and os.path.exists(snap_path(slot)):
+        if not warm and snapshot and not clean and os.path.exists(snap_path(slot)):
             # Restore the last build state of this tree: the build continues incrementally instead of cold.
             sm.phase = "restore"
             t = time.time()
