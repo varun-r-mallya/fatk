@@ -182,6 +182,17 @@ class Progress:
         self.say(None)
 
 
+def ccache_stats():
+    """Cumulative ccache counters; diff two snapshots to get one build's hits/misses."""
+    r = subprocess.run(["ccache", "--print-stats"], env={**os.environ, **ENV}, capture_output=True, text=True)
+    st = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition("\t")
+        if v.strip().isdigit():
+            st[k] = int(v)
+    return st
+
+
 def have(sha):
     return subprocess.run(["git", f"--git-dir={GIT_DIR}", "cat-file", "-e", f"{sha}^{{commit}}"],
                           capture_output=True).returncode == 0
@@ -285,6 +296,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         else:
             cc = 'CC="ccache gcc" HOSTCC="ccache gcc"'
         mk = f"make -C {src} O={obj} {cc}"
+        cc0 = ccache_stats()
         if changed_cfg:
             sm.phase = "olddefconfig"
             rc = pr.run(f"{mk} -j{ncpu} olddefconfig", quiet=True)
@@ -295,9 +307,15 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         t_build = time.time()
         sm.phase = "artifacts"
         pr.say(f"[fatk] make {'ok' if not rc else f'failed ({rc})'} in {t_build - t_src:.0f}s")
-        pr.run("ccache -s | grep -E '^ *(Hits|Misses)' | head -2 | tr -s ' '", quiet=True)
-        for l in pr.lines[-2:]:
-            pr.say(f"[fatk] ccache {l.strip()}")
+        cc1 = ccache_stats()
+        d = {k: cc1.get(k, 0) - cc0.get(k, 0) for k in ("direct_cache_hit", "preprocessed_cache_hit", "cache_miss")}
+        hits, miss = d["direct_cache_hit"] + d["preprocessed_cache_hit"], d["cache_miss"]
+        if hits + miss:
+            pr.say(f"[fatk] this build: {hits + miss} compiler calls, {hits} from ccache, {miss} compiled "
+                   f"({100 * hits / (hits + miss):.0f}% hits)")
+        else:
+            pr.say("[fatk] this build: no compiler calls (nothing changed for make)")
+        res["ccache"] = {"hits": hits, "misses": miss}
         res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src, n_obj=pr.n_obj, config_changed=changed_cfg)
         if rc:
             return res
