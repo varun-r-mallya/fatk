@@ -383,7 +383,7 @@ def save_manifest(tree, slot, old, hashes):
     json.dump(m, open(manifest_path(slot), "w"))
 
 
-def run_build(fn, q, kw, verbose):
+def run_build(fn, q, kw, verbose, eta=None):
     import modal
     run_build.t_first = None
     call = fn.spawn(**kw)
@@ -407,7 +407,7 @@ def run_build(fn, q, kw, verbose):
                 if it is None:
                     done = True
                     break
-                print(it, flush=True)
+                print(eta.annotate(it) if eta and isinstance(it, str) else it, flush=True)
             if not items:
                 try:
                     res = call.get(timeout=0)
@@ -698,15 +698,68 @@ def profile_report(prof):
               f"{cl.get('download_s', 0):.0f}s for {cl.get('download_mib', 0):.0f} MiB (not billed as compute)")
 
 
-def save_profile(res, cpu, mem, warm_s, client):
+def save_profile(res, cpu, mem, warm_s, client, slot="", make_args=()):
     d = os.path.join(CACHE, "profiles")
     os.makedirs(d, exist_ok=True)
     prof = {"time": time.time(), "cpu_req": cpu[0], "cpu_max": cpu[1], "mem_req_mib": mem[0], "warm_s": warm_s,
             "wall_s": res.get("wall_s"), "src_s": res.get("src_s"), "build_s": res.get("build_s"),
-            "warm": res.get("warm"), "samples": res.get("profile", []), "client": client}
+            "warm": res.get("warm"), "samples": res.get("profile", []), "client": client, "slot": slot,
+            "make": list(make_args), "n_obj": res.get("n_obj"), "config_changed": res.get("config_changed"),
+            "rc": res.get("rc")}
     with open(os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".json"), "w") as f:
         json.dump(prof, f)
     return prof
+
+
+def history(slot, make_args):
+    """Successful past builds of this tree with the same make args, newest last."""
+    d = os.path.join(CACHE, "profiles")
+    out = []
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        try:
+            p = json.load(open(os.path.join(d, f)))
+        except ValueError:
+            continue
+        if p.get("slot") == slot and p.get("make") == list(make_args) and p.get("rc") == 0 and p.get("wall_s"):
+            out.append(p)
+    return out
+
+
+class Eta:
+    """Predicts this build's remote duration from history and annotates progress lines with an ETA."""
+
+    def __init__(self, slot, make_args, warm_s):
+        hist = history(slot, make_args)
+        last_end = hist[-1]["time"] if hist else 0
+        self.warm = bool(hist) and time.time() - last_end < warm_s - 20  # container probably still up
+        same = [p for p in hist if bool(p.get("warm")) == self.warm][-3:]
+        self.expect = sorted(p["wall_s"] for p in same)[len(same) // 2] if same else None
+        self.n_total = sorted(p["n_obj"] for p in same if p.get("n_obj"))[-1] if same and not self.warm \
+            and any(p.get("n_obj") for p in same) else None
+        self.n_hist = len(same)
+        self.t0 = None
+
+    def banner(self):
+        kind = "warm (incremental)" if self.warm else "cold (fresh container, ccache)"
+        if self.expect is None:
+            guess = "a few minutes" if self.warm else "roughly 5-15 min"
+            return f"[fatk] likely {kind}; no history for this tree + make args yet, expect {guess}"
+        return (f"[fatk] likely {kind}: expect ~{self.expect / 60:.1f} min remote "
+                f"(median of {self.n_hist} previous), plus container start and download")
+
+    def annotate(self, line):
+        if self.t0 is None:
+            self.t0 = time.time()
+        m = re.match(r"\[\s*(\d+)s\]\s+(\d+) built \|", line)
+        if not m or self.expect is None:
+            return line
+        el = time.time() - self.t0
+        if self.n_total:
+            frac = min(int(m.group(2)) / self.n_total, 0.99)
+            rem = el / max(frac, 0.01) * (1 - frac) if frac > 0.05 else self.expect - el
+            return f"{line}  [~{frac * 100:.0f}%, ~{max(rem, 0) / 60:.1f} min left]"
+        rem = self.expect - el
+        return f"{line}  [{'~%.1f min left' % (rem / 60) if rem > 0 else 'over the usual time'}]"
 
 
 def profile_cmd(argv):
@@ -778,6 +831,8 @@ def build_cmd(argv):
           "more while bursting)")
     if len(bundle) > 100 << 20:
         die("bundle over 100 MiB: large untracked files? add them to .gitignore")
+    eta = Eta(slot, o["make"], warm_s)
+    print(eta.banner())
     if o["dry"]:
         return
 
@@ -792,18 +847,18 @@ def build_cmd(argv):
               want_vmlinux=o["vmlinux"], verbose=o["verbose"], jid=f"j{time.time_ns()}")
     t0 = time.time()
     billed = Billed()
-    res = run_build(f, q, kw, o["verbose"])
+    res = run_build(f, q, kw, o["verbose"], eta)
     if res.get("missing_base") and not fetch_url:
         print("[fatk] build machine lost that base (new Volume/account?); retrying from upstream")
         save_known([])
         base, fetch_url, fetch_ref = upstream_base(tree, o["upstream"])
         kw.update(base=base, fetch_url=fetch_url, fetch_ref=fetch_ref, bundle=make_bundle(tree, commit, base),
                   jid=f"j{time.time_ns()}")
-        res = run_build(f, q, kw, o["verbose"])
+        res = run_build(f, q, kw, o["verbose"], eta)
     if not res.get("missing_base"):
         save_known(known + [base, head])  # both are now in the remote object store
     if res.get("rc"):
-        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0})
+        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0}, slot, o["make"])
         print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
         print(billed.line())
         if o["profile"]:
@@ -814,7 +869,7 @@ def build_cmd(argv):
     if res.get("tarball"):
         download(vol, tree, res)
     prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
-                                                "download_mib": download.bytes / 2**20})
+                                                "download_mib": download.bytes / 2**20}, slot, o["make"])
     save_manifest(tree, slot, old, res.get("hashes", {}))
     if ".config.fatk" in res.get("sent", []):
         print("[fatk] note: olddefconfig changed your config remotely; see .config.fatk (your .config untouched)")

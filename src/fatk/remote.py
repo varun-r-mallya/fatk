@@ -298,7 +298,7 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         pr.run("ccache -s | grep -E '^ *(Hits|Misses)' | head -2 | tr -s ' '", quiet=True)
         for l in pr.lines[-2:]:
             pr.say(f"[fatk] ccache {l.strip()}")
-        res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src)
+        res.update(rc=rc, src_s=t_src - t0, build_s=t_build - t_src, n_obj=pr.n_obj, config_changed=changed_cfg)
         if rc:
             return res
 
