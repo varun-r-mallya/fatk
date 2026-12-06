@@ -10,6 +10,8 @@
   fatk -n                       show what would be sent; starts nothing
   fatk --clean ...              build from an empty build dir (no warm state, no snapshot); ccache still used
   fatk --no-ccache ...          compile every file for real; fresh results replace the ccache entries
+  fatk --get-build [DIR] [-y]   download the last successful build's whole build dir (all .o, unstripped
+                                .ko, generated headers) into DIR (default: ../<tree>-fatk-build)
   fatk --log [N]                full log of this tree's last failed build (last N lines; default all)
   fatk --forget                 drop this tree's remote state (snapshot, stored vmlinux, artifact records);
                                 the next build starts clean
@@ -878,6 +880,60 @@ def clean_marker(slot):
     return os.path.join(CACHE, "manifest", slot + ".clean")
 
 
+def get_build_cmd(argv):
+    """Unpack the tree's build directory (O=) from its latest snapshot into a local directory."""
+    import modal
+    yes = "-y" in argv or "--yes" in argv
+    args = [a for a in argv if a not in ("-y", "--yes")]
+    tree, slot = tree_and_slot()
+    dest = os.path.abspath(os.path.expanduser(args[0])) if args else \
+        os.path.join(os.path.dirname(tree), os.path.basename(tree) + "-fatk-build")
+    vol = modal.Volume.from_name(CFG["modal"]["volume"])
+    try:
+        entry = next(e for e in vol.listdir("snap") if os.path.basename(e.path) == f"{slot}.tar.zst")
+    except (StopIteration, Exception):
+        die("no snapshot for this tree: build once with [build] snapshot = true (the default)")
+    size = entry.size
+    print(f"[fatk] snapshot of {os.path.basename(tree)}: {size / 2**30:.1f} GiB compressed, saved "
+          f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(entry.mtime))}; the whole archive is downloaded, "
+          f"only the build dir is kept -> {dest}")
+    if not yes and input("[fatk] download? [y/N] ").strip().lower() != "y":
+        return
+    os.makedirs(dest, exist_ok=True)
+    t = time.time()
+    p = subprocess.Popen(["bash", "-c", f"zstd -dcq | tar -C {shlex_quote(dest)} -xf - --strip-components=2 "
+                         f"{shlex_quote(slot + '/out')}"], stdin=subprocess.PIPE)
+    n, last = 0, 0.0
+    try:
+        for chunk in vol.read_file(f"snap/{slot}.tar.zst"):
+            p.stdin.write(chunk)
+            n += len(chunk)
+            if time.time() - last > 10:
+                last = time.time()
+                print(f"[fatk] {n / 2**20:.0f} / {size / 2**20:.0f} MiB ({n / 2**20 / max(last - t, 1):.1f} MiB/s)",
+                      flush=True)
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    if p.wait():
+        die("unpacking the build dir failed", 1)
+    try:
+        want = open(os.path.join(CACHE, "manifest", slot + ".vmlinux")).read().strip()
+    except FileNotFoundError:
+        want = ""
+    vml = os.path.join(dest, "vmlinux")
+    if want and os.path.exists(vml) and file_sha256(vml) != want:
+        print("[fatk] note: this build dir is not from your latest build (its snapshot may still have been "
+              "saving, or the latest build failed); it is from the previous successful one")
+    print(f"[fatk] build dir in {dest} ({time.time() - t:.0f}s). In gdb:\n"
+          f"  set substitute-path /build/{slot}/src {tree}")
+
+
+def shlex_quote(x):
+    import shlex
+    return shlex.quote(x)
+
+
 def log_cmd(argv):
     import modal
     _, slot = tree_and_slot()
@@ -1201,6 +1257,8 @@ def main():
         return forget_cmd()
     if argv[:1] == ["--log"]:
         return log_cmd(argv[1:])
+    if argv[:1] == ["--get-build"]:
+        return get_build_cmd(argv[1:])
     if argv == ["--release"]:
         return release_cmd()
     return build_cmd(argv)

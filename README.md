@@ -79,6 +79,7 @@ fatk --release            # stop the idle container at the end of the session
 | `fatk --no-ccache ...` | compile every file for real; fresh results replace the ccache entries |
 | `fatk --forget` | drop this tree's remote state (snapshot, stored vmlinux, artifact records) |
 | `fatk --get-vmlinux` | download the last build's vmlinux |
+| `fatk --get-build [DIR]` | download the last successful build's whole build directory (all `.o`, unstripped `.ko`, generated headers) |
 | `fatk --profile [N]` | show a saved profile |
 | `fatk --cost` | billed cost per app (today, this hour) and month to date |
 | `fatk --release` | stop the idle build container |
