@@ -62,7 +62,8 @@ ENV = {
 }
 
 # In-tree paths (relative to O=) that `vng -r` / gdb / bpftool want after a build.
-ARTIFACTS = ["arch/x86/boot/bzImage", "vmlinux", "System.map", "Module.symvers", "modules.order",
+ARTIFACTS = ["arch/x86/boot/bzImage", "arch/riscv/boot/Image", "arch/riscv/boot/Image.gz",
+             "arch/arm64/boot/Image", "arch/arm64/boot/Image.gz", "vmlinux", "System.map", "Module.symvers", "modules.order",
              "modules.builtin", "modules.builtin.modinfo", "include/config/kernel.release"]
 
 
@@ -262,9 +263,12 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         sm.phase = "checkout"
 
         os.makedirs(src, exist_ok=True)
-        open(f"{root}/b.bundle", "wb").write(bundle)
         git = f"git --git-dir={GIT_DIR}"
-        rc = pr.run(f"{git} fetch -q {root}/b.bundle +refs/fatk/ship:refs/fatk/{slot}", quiet=True)
+        if bundle:
+            open(f"{root}/b.bundle", "wb").write(bundle)
+            rc = pr.run(f"{git} fetch -q {root}/b.bundle +refs/fatk/ship:refs/fatk/{slot}", quiet=True)
+        else:  # clean tree on its base: nothing to fetch; pin the base so it stays reachable
+            rc = pr.run(f"{git} update-ref refs/fatk/{slot} {commit}", quiet=True)
         # One-way read-tree with a private index: rewrites only paths whose content changed (and deletes
         # removed ones), so unchanged files keep their mtimes and make stays incremental. Never touches
         # the bare repo's HEAD, so several slots can share it.
@@ -301,7 +305,8 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         elif any(a.startswith("LLVM=") and a != "LLVM=0" for a in make_args):
             cc = 'CC="ccache clang" HOSTCC="ccache clang"'
         else:
-            cc = 'CC="ccache gcc" HOSTCC="ccache gcc"'
+            cross = next((a.split("=", 1)[1] for a in make_args if a.startswith("CROSS_COMPILE=")), "")
+            cc = f'CC="ccache {cross}gcc" HOSTCC="ccache gcc"'
         mk = f"make -C {src} O={obj} {cc}"
         # Delta base for vmlinux: the build the client has now. A warm container still holds it in out/
         # (its hash was recorded last time); it is copied away because make replaces it.

@@ -348,6 +348,8 @@ def ship_commit(tree):
 
 
 def make_bundle(tree, commit, base):
+    if commit == base:
+        return b""  # nothing local on top of the base: the remote checks out the base itself
     ref = "refs/fatk/ship"
     git("update-ref", ref, commit, cwd=tree)
     try:
