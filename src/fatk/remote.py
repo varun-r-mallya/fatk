@@ -17,6 +17,7 @@ are rewritten, so a warm container builds incrementally. Then make O=/build/<slo
 tar up the artifacts that changed compared with what the client already has.
 """
 import hashlib
+import re
 import resource
 import os
 import shlex
@@ -176,10 +177,20 @@ class Progress:
         stop.set()
         if rc and not self.verbose:
             out = self.lines[start:]
-            errs = [l for l in out if "error" in l.lower() or "undefined reference" in l]
+            noise = ("Error in reading or end of file",)
+            pat = re.compile(r"error[:\]]|\berror\b.*:|undefined reference|\*\*\*|fatal|ld(\.lld)?: ", re.I)
+            errs, seen = [], set()
+            for l in out:
+                if any(n in l for n in noise) or not pat.search(l) or l in seen:
+                    continue
+                seen.add(l)
+                errs.append(l)
+            # make's own "*** [...] Error N" lines are the least informative: show real errors first
+            errs = [l for l in errs if "***" not in l][:30] + [l for l in errs if "***" in l][:6]
             self.say("---- errors ----" if errs else "---- output tail ----")
-            for l in (errs[:40] + ["---- tail ----"] + out[-25:]) if errs else out[-60:]:
+            for l in (errs + ["---- tail ----"] + out[-20:]) if errs else out[-60:]:
                 self.say(l)
+            self.failed_log = out
         return rc
 
     def close(self):
@@ -428,8 +439,11 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             subprocess.run(["cp", f"{obj}/vmlinux", basef])
         cc0 = ccache_stats()
         if changed_cfg:
+            # Same variables as the real build (ARCH=, CROSS_COMPILE=, LLVM=, ...): otherwise kconfig evaluates
+            # the config for the host arch and the build later stops at interactive prompts.
             sm.phase = "olddefconfig"
-            rc = pr.run(f"{mk} -j{ncpu} olddefconfig", quiet=True)
+            mkvars = " ".join(shlex.quote(a) for a in make_args if "=" in a and not a.startswith("-"))
+            rc = pr.run(f"{mk} {mkvars} -j{ncpu} olddefconfig", quiet=True)
         sm.phase = "make:compile"
         user = " ".join(shlex.quote(a) for a in make_args) if make_args else f"-j{ncpu}"
         if subdir:
@@ -446,6 +460,10 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         t_build = time.time()
         sm.phase = "artifacts"
         pr.say(f"[fatk] make {'ok' if not rc else f'failed ({rc})'} in {t_build - t_src:.0f}s")
+        if rc:
+            os.makedirs(f"{VOL}/out/fatk/logs", exist_ok=True)
+            open(f"{VOL}/out/fatk/logs/{slot}.log", "w").write("\n".join(pr.lines) + "\n")
+            pr.say("[fatk] full log saved: fatk --log")
         cc1 = ccache_stats()
         d = {k: cc1.get(k, 0) - cc0.get(k, 0) for k in ("direct_cache_hit", "preprocessed_cache_hit", "cache_miss")}
         hits, miss = d["direct_cache_hit"] + d["preprocessed_cache_hit"], d["cache_miss"]

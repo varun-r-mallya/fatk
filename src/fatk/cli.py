@@ -10,6 +10,7 @@
   fatk -n                       show what would be sent; starts nothing
   fatk --clean ...              build from an empty build dir (no warm state, no snapshot); ccache still used
   fatk --no-ccache ...          compile every file for real; fresh results replace the ccache entries
+  fatk --log [N]                full log of this tree's last failed build (last N lines; default all)
   fatk --forget                 drop this tree's remote state (snapshot, stored vmlinux, artifact records);
                                 the next build starts clean
   fatk -p ...                   print a cost profile after the build: time, CPU use and cost per
@@ -877,6 +878,19 @@ def clean_marker(slot):
     return os.path.join(CACHE, "manifest", slot + ".clean")
 
 
+def log_cmd(argv):
+    import modal
+    _, slot = tree_and_slot()
+    vol = modal.Volume.from_name(CFG["modal"]["volume"])
+    try:
+        text = b"".join(vol.read_file(f"out/fatk/logs/{slot}.log")).decode(errors="replace")
+    except Exception:
+        die("no saved log for this tree (only failed builds keep one)")
+    lines = text.splitlines()
+    n = int(argv[0]) if argv else len(lines)
+    print("\n".join(lines[-n:]))
+
+
 def forget_cmd():
     """Drop this tree's remote state; the next build starts from an empty build dir (ccache stays)."""
     import modal
@@ -1185,6 +1199,8 @@ def main():
         return get_vmlinux_cmd()
     if argv == ["--forget"]:
         return forget_cmd()
+    if argv[:1] == ["--log"]:
+        return log_cmd(argv[1:])
     if argv == ["--release"]:
         return release_cmd()
     return build_cmd(argv)
