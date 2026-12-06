@@ -66,11 +66,65 @@ ARTIFACTS = ["arch/x86/boot/bzImage", "vmlinux", "System.map", "Module.symvers",
              "modules.builtin", "modules.builtin.modinfo", "include/config/kernel.release"]
 
 
+class Sampler:
+    """Every `every` s: busy CPU threads (from /proc/stat), memory in use, and the current phase.
+    The client turns this into a cost-per-phase profile and what-if costs for other requests."""
+
+    # make output lines that start a new phase (checked in order, first match wins)
+    MARKERS = [("  LD      vmlinux.o", "link"), ("  GEN     .vmlinux", "link"), ("  MODPOST", "modules"),
+               ("  LD [M]", "modules"), ("  AS      arch/x86/boot", "bzImage"), ("  BUILD   arch/x86/boot", "bzImage")]
+
+    def __init__(self, every=2.0):
+        self.every, self.phase, self.samples, self.t0 = every, "setup", [], time.time()
+        self.hz = os.sysconf("SC_CLK_TCK")
+        self.stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _cpu():
+        try:
+            f = open("/proc/stat").readline().split()
+            vals = [int(x) for x in f[1:]]
+            return sum(vals) - vals[3] - (vals[4] if len(vals) > 4 else 0)  # minus idle, iowait
+        except Exception:
+            return None
+
+    @staticmethod
+    def _mem_gib():
+        try:
+            m = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+            kb = lambda k: int(m[k].split()[0])
+            return (kb("MemTotal") - kb("MemAvailable")) / 2**20
+        except Exception:
+            return None
+
+    def _loop(self):
+        prev, tprev = self._cpu(), time.time()
+        while not self.stop.wait(self.every):
+            cur, t = self._cpu(), time.time()
+            busy = (cur - prev) / self.hz / (t - tprev) if cur is not None and prev is not None else None
+            self.samples.append([round(t - self.t0, 1), round(busy, 2) if busy is not None else None,
+                                 round(self._mem_gib() or 0, 2), self.phase])
+            prev, tprev = cur, t
+
+    def line(self, line):
+        if self.phase.startswith("make"):
+            for prefix, ph in self.MARKERS:
+                if line.startswith(prefix):
+                    self.phase = "make:" + ph
+                    break
+
+    def done(self):
+        self.stop.set()
+        return self.samples
+
+
 class Progress:
     """Phase messages go out immediately; make output is condensed to one line every `every` s.
     The full log stays on the container; its tail is sent on failure (or everything with verbose)."""
 
-    def __init__(self, jid, verbose, every=10):
+    def __init__(self, jid, verbose, every=10, sampler=None):
+        self.sampler = sampler
         self.q = modal.Queue.from_name(PROGRESS_Q, create_if_missing=True)
         self.jid, self.verbose, self.every = jid, verbose, every
         self.lines, self.last, self.n_obj, self.t0 = [], "", 0, time.time()
@@ -99,6 +153,8 @@ class Progress:
         start = len(self.lines)
         for line in p.stdout:
             line = line.rstrip("\n")
+            if self.sampler:
+                self.sampler.line(line)
             with self.lock:
                 self.lines.append(line)
                 if line.strip():
@@ -168,21 +224,24 @@ def sha256(path):
               scaledown_window=WARM_S)
 def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle: bytes, commit: str,
           config: bytes, make_args: list, have_hashes: dict, want_vmlinux: bool, verbose: bool):
-    pr = Progress(jid, verbose)
+    sm = Sampler()
+    pr = Progress(jid, verbose, sampler=sm)
     t0 = time.time()
     root = f"/build/{slot}"
     src, obj, index = f"{root}/src", f"{root}/out", f"{root}/index"
     ncpu = os.cpu_count()
     ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     res = {"rc": 1}
+    warm = os.path.exists(index)
     try:
-        warm = os.path.exists(index)
         pr.say(f"[fatk] {'warm' if warm else 'cold'} container, {ncpu} threads")
         try:
             vol.reload()  # see bases/ccache committed by other containers since this one started
         except Exception as e:
             pr.say(f"[fatk] volume reload skipped: {e}")
+        sm.phase = "fetch-base"
         ensure_base(pr, base, fetch_url, fetch_ref)
+        sm.phase = "checkout"
 
         os.makedirs(src, exist_ok=True)
         open(f"{root}/b.bundle", "wb").write(bundle)
@@ -206,10 +265,13 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             if pr.run(f"{g} checkout-index -a -f -q && {g} clean -fdxq", quiet=True):
                 raise RuntimeError("could not restore the checkout")
         os.makedirs(obj, exist_ok=True)
-        cfg = f"{obj}/.config"
-        changed_cfg = not os.path.exists(cfg) or open(cfg, "rb").read() != config
+        cfg, sent = f"{obj}/.config", f"{root}/config.sent"
+        # Compare with what the client sent last time: out/.config is the post-olddefconfig version, which
+        # differs from the sent one whenever the local .config isn't olddefconfig-clean.
+        changed_cfg = not (os.path.exists(cfg) and os.path.exists(sent) and open(sent, "rb").read() == config)
         if changed_cfg:
             open(cfg, "wb").write(config)
+            open(sent, "wb").write(config)
         t_src = time.time()
         pr.say(f"[fatk] source ready in {t_src - t0:.0f}s ({'config changed' if changed_cfg else 'same config'})")
 
@@ -224,11 +286,14 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
             cc = 'CC="ccache gcc" HOSTCC="ccache gcc"'
         mk = f"make -C {src} O={obj} {cc}"
         if changed_cfg:
+            sm.phase = "olddefconfig"
             rc = pr.run(f"{mk} -j{ncpu} olddefconfig", quiet=True)
+        sm.phase = "make:compile"
         user = " ".join(shlex.quote(a) for a in make_args) if make_args else f"-j{ncpu}"
         pr.say(f"[fatk] make {user}")
         rc = rc or pr.run(f"{mk} {user}")
         t_build = time.time()
+        sm.phase = "artifacts"
         pr.say(f"[fatk] make {'ok' if not rc else f'failed ({rc})'} in {t_build - t_src:.0f}s")
         pr.run("ccache -s | grep -E '^ *(Hits|Misses)' | head -2 | tr -s ' '", quiet=True)
         for l in pr.lines[-2:]:
@@ -283,7 +348,10 @@ def build(slot: str, jid: str, base: str, fetch_url: str, fetch_ref: str, bundle
         res.update(rc=1, missing_base=isinstance(e, LookupError))
         return res
     finally:
+        sm.phase = "commit"
         vol.commit()  # ccache + any fetched base persist for the next container
+        res["profile"] = sm.done()
+        res["warm"] = warm
         ru = resource.getrusage(resource.RUSAGE_CHILDREN)
         res["wall_s"] = time.time() - t0
         res["cpu_s"] = (ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime)  # thread-seconds

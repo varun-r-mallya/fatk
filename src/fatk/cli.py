@@ -5,6 +5,9 @@
   fatk -v make ...              stream the full make output instead of a line every 10 s
   fatk --no-vmlinux             skip vmlinux (hundreds of MB; zstd on the wire)
   fatk -n                       show what would be sent; starts nothing
+  fatk -p ...                   print a cost profile after the build: time, CPU use and cost per
+                                phase, and what other core requests would have cost
+  fatk --profile [N]            show the profile of the last (or N-th last) build again
   fatk --init [--yes]           interactive setup: Modal account, Volume, optional LLVM fork; then
                                 creates everything remotely. Idempotent: rerun it when things break.
   fatk --check                  check that this kernel tree is set up so fatk can build it
@@ -382,6 +385,7 @@ def save_manifest(tree, slot, old, hashes):
 
 def run_build(fn, q, kw, verbose):
     import modal
+    run_build.t_first = None
     call = fn.spawn(**kw)
     done = False
 
@@ -397,6 +401,8 @@ def run_build(fn, q, kw, verbose):
                 items = q.get_many(500, block=True, timeout=5, partition=kw["jid"])
             except queue.Empty:
                 items = []
+            if items and not getattr(run_build, "t_first", None):
+                run_build.t_first = time.time()
             for it in items:
                 if it is None:
                     done = True
@@ -430,7 +436,7 @@ def download(vol, tree, res):
     except Exception:
         pass
     dt = time.time() - t
-    download.bytes = n
+    download.bytes, download.secs = n, dt
     print(f"[fatk] downloaded {n / 2**20:.0f} MiB in {dt:.0f}s ({n / 2**20 / max(dt, 0.1):.0f} MiB/s)")
 
 
@@ -648,8 +654,73 @@ def shell_cmd():
 
 # ---------------------------------------------------------------- build
 
+def profile_report(prof):
+    """Cost per phase from the remote samples, plus what-if costs for other core requests (assuming the
+    same speed, i.e. that the burst capacity actually used stays available)."""
+    req, mem_req, warm_s = prof["cpu_req"], prof["mem_req_mib"] / 1024, prof["warm_s"]
+    samples = [x for x in prof["samples"] if x[1] is not None]
+    if not samples:
+        print("[profile] no CPU samples (no /proc/stat on the build machine?)")
+        return
+    rows, order = {}, []
+    prev_t = 0.0
+    for t, busy, mem, ph in samples:
+        dt, prev_t = t - prev_t, t
+        cores = busy / 2  # Modal bills physical cores; a core is 2 hardware threads
+        r = rows.setdefault(ph, {"s": 0.0, "thr_s": 0.0, "mem": 0.0, "cost": 0.0, "idle": 0.0})
+        if ph not in order:
+            order.append(ph)
+        r["s"] += dt
+        r["thr_s"] += busy * dt
+        r["mem"] = max(r["mem"], mem)
+        r["cost"] += (max(req, cores) * CPU_RATE + max(mem_req, mem) * MEM_RATE) * dt / 3600
+        r["idle"] += max(0.0, req - cores) * CPU_RATE * dt / 3600
+    tot = {k: sum(r[k] for r in rows.values()) for k in ("s", "thr_s", "cost", "idle")}
+    peak_mem = max(r["mem"] for r in rows.values())
+    print(f"[profile] request {req:g} cores / {mem_req:.0f} GiB; samples every 2 s; phases from make output (approx.)")
+    print(f"  {'phase':15s} {'time':>7s} {'avg thr':>8s} {'peak mem':>9s} {'cost':>8s} {'idle floor':>11s}")
+    for ph in order:
+        r = rows[ph]
+        print(f"  {ph:15s} {r['s']:6.0f}s {r['thr_s'] / max(r['s'], 1):8.1f} {r['mem']:7.1f}Gi "
+              f"${r['cost']:7.3f} ${r['idle']:9.3f}")
+    print(f"  {'total':15s} {tot['s']:6.0f}s {tot['thr_s'] / max(tot['s'], 1):8.1f} {peak_mem:7.1f}Gi "
+          f"${tot['cost']:7.3f} ${tot['idle']:9.3f}")
+    print("  'idle floor' = paid-for request cores that sat unused (billing is max(request, use)).")
+    print(f"[profile] what-if request (same run, same speed), incl. the {warm_s // 60} min warm window:")
+    for r_c in sorted({2, 4, 8, 16, 32, req}):
+        c = sum((max(r_c, b / 2) * CPU_RATE + max(mem_req, m) * MEM_RATE) * 2 / 3600 for _, b, m, _ in samples)
+        c += (r_c * CPU_RATE + mem_req * MEM_RATE) * warm_s / 3600
+        print(f"  {r_c:4g} cores: ${c:.3f}{'   <- current' if r_c == req else ''}")
+    print(f"[profile] memory: peak {peak_mem:.1f} GiB vs request {mem_req:.0f} GiB")
+    cl = prof.get("client", {})
+    if cl:
+        print(f"[profile] client side: container start {cl.get('start_s', 0):.0f}s, download "
+              f"{cl.get('download_s', 0):.0f}s for {cl.get('download_mib', 0):.0f} MiB (not billed as compute)")
+
+
+def save_profile(res, cpu, mem, warm_s, client):
+    d = os.path.join(CACHE, "profiles")
+    os.makedirs(d, exist_ok=True)
+    prof = {"time": time.time(), "cpu_req": cpu[0], "cpu_max": cpu[1], "mem_req_mib": mem[0], "warm_s": warm_s,
+            "wall_s": res.get("wall_s"), "src_s": res.get("src_s"), "build_s": res.get("build_s"),
+            "warm": res.get("warm"), "samples": res.get("profile", []), "client": client}
+    with open(os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".json"), "w") as f:
+        json.dump(prof, f)
+    return prof
+
+
+def profile_cmd(argv):
+    d = os.path.join(CACHE, "profiles")
+    files = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    n = int(argv[0]) if argv else 1
+    if len(files) < n:
+        die("no saved profile yet: run a build first")
+    print(f"[profile] {files[-n]}")
+    profile_report(json.load(open(os.path.join(d, files[-n]))))
+
+
 def parse_args(argv):
-    o = {"verbose": False, "vmlinux": True, "dry": False, "upstream": None, "make": []}
+    o = {"verbose": False, "vmlinux": True, "dry": False, "upstream": None, "make": [], "profile": False}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -660,6 +731,8 @@ def parse_args(argv):
             o["verbose"] = True
         elif a == "-n":
             o["dry"] = True
+        elif a == "-p":
+            o["profile"] = True
         elif a == "--no-vmlinux":
             o["vmlinux"] = False
         elif a == "--upstream":
@@ -730,17 +803,25 @@ def build_cmd(argv):
     if not res.get("missing_base"):
         save_known(known + [base, head])  # both are now in the remote object store
     if res.get("rc"):
+        prof = save_profile(res, cpu, mem, warm_s, {"start_s": (run_build.t_first or t0) - t0})
         print(cost_line(res, cpu[0], mem[0], warm_s=warm_s))
         print(billed.line())
+        if o["profile"]:
+            profile_report(prof)
         die(f"build failed after {time.time() - t0:.0f}s", 1)
-    download.bytes = 0
+    download.bytes, download.secs = 0, 0.0
+    t_start = (run_build.t_first or t0) - t0
     if res.get("tarball"):
         download(vol, tree, res)
+    prof = save_profile(res, cpu, mem, warm_s, {"start_s": t_start, "download_s": download.secs,
+                                                "download_mib": download.bytes / 2**20})
     save_manifest(tree, slot, old, res.get("hashes", {}))
     if ".config.fatk" in res.get("sent", []):
         print("[fatk] note: olddefconfig changed your config remotely; see .config.fatk (your .config untouched)")
     print(cost_line(res, cpu[0], mem[0], download.bytes, warm_s=warm_s))
     print(billed.line(settle=10))
+    if o["profile"]:
+        profile_report(prof)
     print(f"[fatk] done in {time.time() - t0:.0f}s (src {res.get('src_s', 0):.0f}s, "
           f"make {res.get('build_s', 0):.0f}s). Boot: vng -r .")
 
@@ -767,6 +848,8 @@ def main():
         return tool_cmd(argv[0])
     if argv == ["--shell"]:
         return shell_cmd()
+    if argv[:1] == ["--profile"]:
+        return profile_cmd(argv[1:])
     return build_cmd(argv)
 
 
