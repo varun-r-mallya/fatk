@@ -211,6 +211,9 @@ def deploy_if_needed(force=False):
     if r.returncode:
         die(f"modal deploy failed:\n{r.stdout}{r.stderr}")
     open(STAMP, "w").write(h)
+    # Warm containers of the previous version keep receiving calls and run the OLD code: stop them.
+    # (This also stops a build running from another terminal at this moment.)
+    release_cmd(quiet=True)
 
 
 def fn(name):
@@ -901,18 +904,22 @@ def get_vmlinux_cmd():
           f"matches your last build")
 
 
-def release_cmd():
+def release_cmd(quiet=False):
     r = modal_cli("container", "list", "--json", capture_output=True, text=True)
     try:
         cs = [c for c in json.loads(r.stdout) if c.get("app_name") == app_name()]
     except ValueError:
+        if quiet:
+            return
         die(f"could not list containers: {r.stderr.strip()}")
     if not cs:
-        print("[fatk] no fatk containers running")
+        if not quiet:
+            print("[fatk] no fatk containers running")
         return
     for c in cs:
         modal_cli("container", "stop", c["container_id"], capture_output=True)
-        print(f"[fatk] stopped {c['container_id']} (started {c.get('start_time', '?')})")
+        print(f"[fatk] stopped {c['container_id']} (started {c.get('start_time', '?')})"
+              + (" - it ran the previous version" if quiet else ""))
 
 
 def mcp_cmd():
