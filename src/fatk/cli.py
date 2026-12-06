@@ -21,6 +21,8 @@
   fatk --release                stop the idle warm build container now (don't use during a build)
   fatk --shell                  shell on a build-machine container (Volume at /vol); 1-core floor,
                                 bursts, stops when you exit. Only /vol survives.
+  fatk --mcp                    run the MCP server (stdio) for agents; off unless [mcp] enabled = true
+                                and installed with the extra: uv tool install 'fatk[mcp]'
   fatk --version
 Then in the tree: vng -r .
 
@@ -74,6 +76,7 @@ DEFAULTS = {
     "llvm": {"enabled": False, "repo": LLVM_UPSTREAM, "branch": "main", "upstream": "",
              "upstream_branch": "main", "targets": "X86;BPF;AArch64;RISCV", "projects": "clang"},
     "image": {"extra_packages": ""},
+    "mcp": {"enabled": False, "allow_fast": False},
 }
 
 CFG = None      # merged config
@@ -877,6 +880,18 @@ def release_cmd():
         print(f"[fatk] stopped {c['container_id']} (started {c.get('start_time', '?')})")
 
 
+def mcp_cmd():
+    m = CFG.get("mcp", {})
+    if not m.get("enabled"):
+        die(f"the MCP server is off. Enable it with\n\n  [mcp]\n  enabled = true\n\nin {CONFIG_PATH}"
+            " (allow_fast = true also permits --fast builds), then register `fatk --mcp` in your agent.")
+    try:
+        from . import mcp_server
+    except ImportError:
+        die("the MCP server needs the extra: uv tool install 'fatk[mcp]'  (or: pip install 'fatk[mcp]')")
+    mcp_server.main(allow_fast=bool(m.get("allow_fast")))
+
+
 def profile_cmd(argv):
     d = os.path.join(CACHE, "profiles")
     files = sorted(os.listdir(d)) if os.path.isdir(d) else []
@@ -1067,6 +1082,8 @@ def main():
         print(KERNEL_TREE_HELP + "\n")
         sys.exit(0 if check_tree(tree, argv[1] if len(argv) > 1 else None) else 1)
     setup()
+    if argv == ["--mcp"]:
+        return mcp_cmd()
     if argv == ["--cost"]:
         return cost_cmd()
     if argv in (["--versions"], ["--targets"], ["--update-clang"]):

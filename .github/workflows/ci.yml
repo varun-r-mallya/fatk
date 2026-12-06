@@ -26,6 +26,11 @@ jobs:
         run: |
           fatk --version
           fatk --help > /dev/null
+      - name: MCP extra builds a server
+        run: |
+          whl=$(ls dist/*.whl)
+          uv run --no-project --python ${{ matrix.python }} --with "fatk[mcp] @ $PWD/$whl" \
+            python -c "from fatk.mcp_server import make_server; make_server()"
       - name: Dry run against a fake kernel tree (no Modal access needed)
         run: |
           set -eux

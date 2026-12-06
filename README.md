@@ -85,6 +85,38 @@ fatk --release            # stop the idle container at the end of the session
 | `fatk --targets` | LLVM backends available on the build image |
 | `fatk --update-clang` | fast-forward the LLVM checkout from upstream and rebuild it |
 | `fatk --shell` | interactive shell on a build container (only `/vol` persists) |
+| `fatk --mcp` | MCP server for agents (stdio); off unless enabled, see below |
+
+## Use from agents (MCP)
+
+`fatk` includes an optional [MCP](https://modelcontextprotocol.io) server, so coding agents can build
+and test kernels. It is off by default: install the extra and enable it explicitly.
+
+```sh
+uv tool install 'fatk[mcp]'
+```
+
+```toml
+# ~/.config/fatk/config.toml
+[mcp]
+enabled = true
+allow_fast = false        # true lets agents request 64-core --fast builds
+```
+
+Then register the stdio server with your agent, for example `claude mcp add fatk -- fatk --mcp`.
+
+The server exposes these tools:
+- `build`: make arguments, `dry_run`, `profile`, `vmlinux`, `fast`
+- `check`
+- `get_vmlinux`
+- `cost`
+- `last_profile`
+- `versions`
+- `release`
+
+Each call runs the CLI and returns its output. Interactive commands (`--shell`, `--init`,
+`--update-clang`) are not exposed. Builds cost money; the tool descriptions say so, and `fast` builds
+are refused unless `allow_fast` is set.
 
 ## How it works
 
